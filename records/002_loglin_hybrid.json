@@ -3,31 +3,31 @@
   "train_sha256": "7bc61aec2c77609cce89c5c50b246f433f0f98ac8457aa0e929b3d7f49c9c1b3",
   "val_sha256": "d7998c8fdf77d5e9c56ccc1245bc11be2761db70ac3b5c80c546227340c8df0e",
   "model": "hl_lm.model:HLLM",
-  "val_bpb": 0.949744,
-  "val_total_bits": 767079.42,
+  "val_bpb": 0.928242,
+  "val_total_bits": 749713.61,
   "val_stories": 1000,
   "val_bytes": 807670,
   "train_stories": 25000,
   "train_bytes": 19972742,
-  "train_seconds": 135.901,
-  "eval_seconds": 116.208,
-  "eval_bytes_per_sec": 6950.2,
-  "artifact_bytes": 46567177,
-  "code_bytes": 29334,
+  "train_seconds": 150.353,
+  "eval_seconds": 153.808,
+  "eval_bytes_per_sec": 5251.1,
+  "artifact_bytes": 50646013,
+  "code_bytes": 40900,
   "python": "3.10.12",
   "machine": "Linux x86_64",
   "samples": [
     {
       "prompt": "Once upon a time, there was a little girl named Lily who ",
-      "output": "Once upon a time, there was a little girl named Lily who was sad. He asked her, \"what is too small for being kind and helpful makes her for helpful makes his hand.\n\"His mistake her Mommy, \"wild.\" His mom said, \"It's makes a little girl n"
+      "output": "Once upon a time, there was a little girl named Lily who was very adventurous. He liked to play with her toys in her toys in her toys, books, and a little hole in her toy car and thanked her. She gave her for her help and flew out of the"
     },
     {
       "prompt": "One day, a small dog found a shiny red ball in the park. ",
-      "output": "One day, a small dog found a shiny red ball in the park. He saw a big tree. He wanted to show the pictures came, and the ball was a sweet smell. The boy said, \"It's time to care for her and he said, \"Hello, I am a magic fish. The ball wa"
+      "output": "One day, a small dog found a shiny red ball in the park. He saw a big tree. He wanted to share the toys with his friends.\nHe said either. They share their toys and play together.\" The lion said, \"I want to see the cat. They say they shou"
     },
     {
       "prompt": "Tom looked at his mom and asked, \"Can we ",
-      "output": "Tom looked at his mom and asked, \"Can we go in a big garden, there lived a little boy named Tom had an idea. He called her mom. They took his friends were happy and played with the ball all all day. They took a big golf b"
+      "output": "Tom looked at his mom and asked, \"Can we go in each. They thanked the small mouse heard the song and wanted to play with his toys and play with her toys and play with her friends. They like to play with his toy car and pl"
     }
   ]
 }
