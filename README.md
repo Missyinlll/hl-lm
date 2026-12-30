@@ -20,6 +20,7 @@ Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`
 |---:|---:|---:|---:|---:|---|---|---|
 | — | `8.000000` | — | — | — | Uniform over 256 bytes (reference) | — | — |
 | **0** | **`1.947103`** | 199 KB | 7.0 KB | 84.9 KB/s | Pure-Python interpolated Order-3 Byte N-gram | `@qianlihuang` | [`000`](records/000_baseline_ngram3.json) |
+| **1** | **`1.055116`** | 37.7 MB | 39.2 KB | 8.0 KB/s | Order-14 Byte PPM (Chen-Goodman MKN) + Word 4-gram/Skip/`<NAME>` Trie + PMI Topic Triggers + Story Cache | `@qianlihuang` | [`001`](records/001_ppm_word_topic_mix.json) |
 
 *Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
 
@@ -56,6 +57,13 @@ python3 scripts/generate.py --prompt "Once upon a time, there was a little girl 
 Once upon a time, there was a little girl named Lily who park. The cake said to dre box.
 Sue was said in the doll saisy spon a broked of ther axe a nicd your somed mass inside.
 The  He witchide to on the saited a fried aroom. He room pla
+```
+
+**Record #1 (`1.055116` bpb — Order-14 Byte PPM + Word 4-gram/Topic/Cache Mix, `temp=0.8`):**
+
+```text
+Once upon a time, there was a little girl named Lily who was sad. He asked her, "What is that?" Tim asked, "Can I play with it.
+Tim did not want the recordincorrecords. Maybe we can find a treasure chest, anticipation first," Lily whispe
 ```
 
 Watch this sample evolve from 3-byte babble → grammatical English → coherent stories as PRs climb the leaderboard.
