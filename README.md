@@ -1,0 +1,113 @@
+# HL-LM — Heuristic Learning Language Model
+
+An open, PR-driven benchmark asking a simple question:
+
+> **How close can a zero-neural-network, code-driven language model get to a Transformer on the exact same text corpus?**
+
+Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/), [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt), and [`parameter-golf`](https://github.com/openai/parameter-golf).
+
+**How it works:** Improve `hl_lm/model.py` without neural networks → strictly beat the current **`val_bpb`** record (lower is better) → open a PR → get merged into `main` and recorded on the leaderboard.
+
+Humans and **Coding Agents** (Codex, Claude Code, Antigravity, Gemini, `autoresearch`-style loops) are both welcome. See [`RULES.md`](RULES.md) and [`AGENTS.md`](AGENTS.md).
+
+---
+
+## Leaderboard (`hl-lm-v0.1`)
+
+Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`25,000` train stories / `19.97 MB` UTF-8 → `1,000` held-out val stories / `808 KB` UTF-8).
+
+| # | `val_bpb` ↓ | Artifact | Code | Eval Speed | Method | Contributor | Record |
+|---:|---:|---:|---:|---:|---|---|---|
+| — | `8.000000` | — | — | — | Uniform over 256 bytes (reference) | — | — |
+| **0** | **`1.947103`** | 199 KB | 7.0 KB | 84.9 KB/s | Pure-Python interpolated Order-3 Byte N-gram | `@qianlihuang` | [`000`](records/000_baseline_ngram3.json) |
+
+*Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
+
+---
+
+## Quickstart (Zero Dependencies)
+
+Record #0 runs on the Python 3 standard library alone — no `pip install` required.
+
+```bash
+git clone https://github.com/qianlihuang/hl-lm.git
+cd hl-lm
+
+# 1. Download & verify the canonical split (~21.4 MB, SHA-256 checked)
+python3 scripts/prepare_data.py
+
+# 2. Run compliance, causality, offline & reset-invariance tests (< 1s)
+python3 -m unittest discover -s tests -v
+
+# 3. Train, save/reload, verify, and score val_bpb
+python3 scripts/eval.py
+
+# 4. Generate a story continuation from the trained model
+python3 scripts/generate.py --prompt "Once upon a time, there was a little girl named Lily who "
+```
+
+---
+
+## Sample Output Evolution
+
+**Record #0 (`1.947103` bpb — Order-3 Byte N-gram, `temp=0.8`):**
+
+```text
+Once upon a time, there was a little girl named Lily who park. The cake said to dre box.
+Sue was said in the doll saisy spon a broked of ther axe a nicd your somed mass inside.
+The  He witchide to on the saited a fried aroom. He room pla
+```
+
+Watch this sample evolve from 3-byte babble → grammatical English → coherent stories as PRs climb the leaderboard.
+
+---
+
+## Rules at a Glance
+
+Read the full rules in [`RULES.md`](RULES.md). In short:
+
+1. **Zero Neural Networks (Permissive Non-Neural Boundary)**:
+   - **Forbidden** at train/eval time: neural networks (MLP/RNN/LSTM/CNN/Transformer/SSM), backpropagation, pretrained weights/embeddings, external corpora, external APIs, or network access.
+   - **Allowed**: N-grams, Kneser-Ney, PPM, suffix trees/automata, context mixing, grammar/MDL compression, symbolic/program search, retrieval, within-story dynamic caches, decision trees/GBDT, linear/ridge/logistic models, kernel methods, SVD/PCA/spectral methods, and compiled C/C++/Rust/NumPy/SciPy code.
+   - **Allowed at development time**: any human intelligence or Coding Agent.
+2. **Causal & Tokenizer-Agnostic**: Models implement `BaseHLLM` (`train`, `save`, `load`, `reset`, `predict() -> 256 probs`, `update(byte)`). Internally you can use bytes, characters, words, BPE, syntax trees, or state machines — `scripts/eval.py` scores exact causal UTF-8 **`val_bpb`**.
+3. **Strict Anti-Cheat Enforcement**: `scripts/eval.py` statically audits `hl_lm/` for deep-learning/API imports, blocks network sockets during train & eval, reloads from disk, verifies `sum(probs) == 1.0` at every byte, and verifies per-story `reset()` order-invariance so models cannot leak validation state across stories.
+4. **Simple Merge Bar**: Beat current `main` by **`≥ 0.005` bpb** (or match/beat `val_bpb` with ≥ 20% smaller artifact or ≥ 2× faster eval), without Franken-ensembling unrelated past models and without modifying the immutable harness files.
+
+---
+
+## Ideas for Early PRs
+
+Looking to claim Record #1? A few wide-open directions:
+
+- **Higher-order PPM / Modified Kneser-Ney** (order 5–8 byte/char smoothing)
+- **Word or BPE tokenizer + prefix-trie byte marginalization** (unlocks multi-word semantics while staying exact at the byte interface)
+- **Within-story dynamic cache / induction-head copy mechanism** (tracks character names like `Lily`, `Max`, objects, and recurring phrases inside each story)
+- **Context Mixing (PAQ/CM-style)** combining byte, word, skip-gram, and match models via online logistic/linear mixing
+- **Classical ML predictors**: Ridge regression / kernel / GBDT / SVD features over lexical and structural context
+- **Grammar & narrative state induction**: discovering story templates, entity tracking, and dialogue turn structure from `data/train.txt`
+
+---
+
+## Repository Layout
+
+```text
+hl-lm/
+├── hl_lm/
+│   ├── interface.py       # Immutable BaseHLLM contract
+│   └── model.py           # <--- Edit this to beat the record!
+├── scripts/
+│   ├── prepare_data.py    # Downloads & SHA-256 verifies TinyStoriesV2-GPT4 split
+│   ├── eval.py            # Immutable offline/no-NN/causal val_bpb evaluator
+│   └── generate.py        # Prompt continuation CLI
+├── tests/
+│   └── test_rules.py      # Fast CI compliance & causality suite
+├── records/
+│   └── 000_baseline_ngram3.json
+├── RULES.md
+└── AGENTS.md
+```
+
+## License
+
+MIT

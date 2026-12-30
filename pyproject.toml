@@ -1,0 +1,8 @@
+[project]
+name = "hl-lm"
+version = "0.1.0"
+description = "Heuristic Learning Language Model — an open, zero-neural-network language modeling benchmark"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []

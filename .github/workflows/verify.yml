@@ -1,0 +1,33 @@
+name: Verify HL-LM Rules
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install optional numeric deps if requirements.txt exists
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+      - name: Check immutable harness files on PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "Checking changed files (informational)..."
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD"
+
+      - name: Run compliance, causality, offline, and reset invariance tests
+        run: python3 -m unittest discover -s tests -v

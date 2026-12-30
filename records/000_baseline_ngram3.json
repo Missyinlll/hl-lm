@@ -1,0 +1,31 @@
+{
+  "benchmark": "hl-lm-v0.1",
+  "model": "hl_lm.model:HLLM",
+  "val_bpb": 1.947103,
+  "val_total_bits": 1572616.87,
+  "val_stories": 1000,
+  "val_bytes": 807670,
+  "train_stories": 25000,
+  "train_bytes": 19972742,
+  "train_seconds": 17.53,
+  "eval_seconds": 9.511,
+  "eval_bytes_per_sec": 84915.7,
+  "artifact_bytes": 203659,
+  "code_bytes": 7186,
+  "python": "3.14.4",
+  "machine": "Darwin x86_64",
+  "samples": [
+    {
+      "prompt": "Once upon a time, there was a little girl named Lily who ",
+      "output": "Once upon a time, there was a little girl named Lily who park. The cake said to dre box. Sue was said in the doll saisy spon a broked of ther axe a nicd your somed mass inside. The  He witchide to on the saited a fried aroom. He room pla"
+    },
+    {
+      "prompt": "One day, a small dog found a shiny red ball in the park. ",
+      "output": "One day, a small dog found a shiny red ball in the park. But to park. They happy lood to ther. They happy.\nOne wanter.\nWhen the me  pully. Lily with his mome feeliver. Her had heree. He Lily hand and Sam saw a like new out. They rabless "
+    },
+    {
+      "prompt": "Tom looked at his mom and asked, \"Can we ",
+      "output": "Tom looked at his mom and asked, \"Can we cat eacat was se, thant to her be oth the to played the and wand to man amazed Amy could and read ful what was along, and eat help younder. He . The a good to see to th and and the"
+    }
+  ]
+}
