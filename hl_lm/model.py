@@ -1,1231 +1,424 @@
-"""Byte PPM and word/class 5-grams with story and dialogue adaptation."""
-import gc
-import math
+"""A word and separator model with causal byte backoff. Python standard library only."""
+import lzma
 import pickle
-import zlib
+import re
 from collections import Counter, defaultdict
+from math import exp, log, log1p, sqrt
 
 from .interface import BaseHLLM
 
-ARTIFACT_FORMAT = ("hl-lm-loglin-v6", 6)
-OPENING_BYTES = 20
-SEPARATORS = b" .,!?"
-BOUNDARY_MIN_COUNTS = (1, 5, 10, 15)
-MIN_COUNTS = (0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3)
-MASK = tuple((1 << (8 * k)) - 1 for k in range(len(MIN_COUNTS)))
-STORY_ORDER = 10
-NEW_NAME_SHARE = 0.02  # Reserve some mass for unseen names after a character appears.
-
-N_WORD_CLASSES = 160
-CLASS_CTX_DIM = 160
-
-ALPHA = frozenset(range(65, 91)) | frozenset(range(97, 123))
-ALPHA_LIST = tuple(sorted(ALPHA))
-NON_ALPHA = tuple(b for b in range(256) if b not in ALPHA)
-UPPER = frozenset(range(65, 91))
-SENT_END = frozenset((ord("."), ord("!"), ord("?"), ord("\n")))
-QUOTE_B = ord("\"")
-COMMA_B = ord(",")
-WORD_START_BYTES = frozenset((32, 10, 34, 40))
-
-BOS = 0
-NAME_ID = 1
-EOS_ID = 2
-QUOTE_ID = 3
-COMMA_ID = 4
-VOCAB_START = 5
-PRONOUNS = (
-    (b"he", b"him", b"his", b"himself"),
-    (b"she", b"her", b"hers", b"herself"),
-    (b"they", b"them", b"their", b"themselves"),
-)
-
-STOPWORDS = frozenset((
-    b"the", b"a", b"an", b"and", b"to", b"of", b"in", b"it", b"is", b"was",
-    b"he", b"she", b"they", b"his", b"her", b"that", b"with", b"for", b"on",
-    b"as", b"at", b"by", b"from", b"up", b"out", b"so", b"but", b"not", b"be",
-    b"had", b"have", b"were", b"are", b"this", b"one", b"all", b"there", b"their",
-    b"said", b"very", b"day", b"once", b"upon", b"time", b"little", b"big",
-    b"you", b"i", b"we", b"my", b"me", b"him", b"them", b"what", b"when", b"who",
-))
+UNK, BOS, SPACE = range(3)
+START = (BOS,) * 5
+FORMAT = b"HL-LM-runs-1\0"
 
 
-def discounts(table, low_d1=0.35, hi_d1=0.92, hi_d2=1.45, hi_d3=1.85):
-    """Clamped Chen-Goodman discounts (D1, D2, D3+) for packed-int or dict count tables."""
-    n = Counter()
-    for val in table.values():
-        if type(val) is int:
-            c = val >> 8
-            if c <= 4:
-                n[c] += 1
-        else:
-            for c in val.values():
-                if c <= 4:
-                    n[c] += 1
-    if not n[1] or not n[2]:
-        return 0.62, 0.78, 0.86
-    y = n[1] / (n[1] + 2 * n[2])
-    a = 1 - 2 * y * (n[2] / n[1])
-    b = 2 - 3 * y * (n[3] / n[2]) if n[3] else a + 0.15
-    c = 3 - 4 * y * (n[4] / n[3]) if n[3] and n[4] else b + 0.08
-    a = max(low_d1, min(hi_d1, a))
-    b = max(a, min(hi_d2, b))
-    return a, b, max(b, min(hi_d3, c))
+def _classes(sequences, first, size):
+    """Cluster the square-root counts of frequent left and right neighbors."""
+    width = 170
+    rows = [Counter() for _ in range(size)]
+    features = [min(i, 23) if i < first else i - first + 24 for i in range(size)]
+    for seq in sequences:
+        seq = [w for w in seq if w != SPACE]
+        for a, b in zip(seq, seq[1:]):
+            if a >= first and features[b] < width:
+                rows[a][features[b]] += 1
+            if b >= first and features[a] < width:
+                rows[b][width + features[a]] += 1
+    vectors = [[(j, sqrt(c)) for j, c in sorted(row.items())] for row in rows]
+    ids = range(first, size)
+    k = min(128, len(ids))
+    top = k // 3
+    step = max(1, (min(len(ids), 2000) - top) // max(k - top, 1))
+    seeds = list(ids[:top]) + list(ids[top::step])[:k - top]
+    centers = [[0.0] * (2 * width) for _ in seeds]
+    for center, w in zip(centers, seeds):
+        for j, v in vectors[w]:
+            center[j] = v
+    labels = list(range(size))
+    for _ in range(6):
+        for row in centers:
+            norm = sqrt(sum(x * x for x in row)) or 1
+            row[:] = [x / norm for x in row]
+        sums = [[0.0] * (2 * width) for _ in centers]
+        for w in ids:
+            best = -1.0
+            for i, center in enumerate(centers):
+                dot = 0.0
+                for j, v in vectors[w]:
+                    dot += v * center[j]
+                if dot > best:
+                    best, label = dot, i
+            labels[w] = first + label
+            for j, v in vectors[w]:
+                sums[label][j] += v
+        centers = sums
+    return labels
 
 
-def _prune_table(table, min_ctx, top_k):
+def _grams(seqs, first, code, gap):
+    """Lower orders count distinct left extensions before pruning."""
+    counts = Counter()
+    for seq in seqs:
+        h = START
+        for w in seq:
+            if (BOS < w < first) == gap:
+                counts[h + (code[w],)] += 1
+            if w != SPACE:
+                h = h[1:] + (code[w],)
+    tables = {}
+    for n in range(len(START), 0, -1):
+        back = Counter()
+        rows = defaultdict(dict)
+        for key, c in counts.items():
+            back[key[1:]] += 1
+            if c > 1 or n < 4:
+                rows[key[:-1]][key[-1]] = c
+        cutoff = 6 if gap and n >= 2 else 1 + (n >= 3)
+        for h in sorted(rows):
+            if sum(rows[h].values()) >= cutoff:
+                tables[h] = dict(sorted(rows[h].items()))
+        counts = back
+    total = sum(counts.values())
+    prior = {w: c / total for (w,), c in counts.items()}
+    return tables, prior
+
+
+def _topics(seqs, first):
+    """Estimate signed word associations from counts in stories containing a cue."""
+    pairs, df, totals = defaultdict(Counter), Counter(), Counter()
+    for s in seqs:
+        freq = Counter(w for w in s if w >= first)
+        df.update(freq.keys())
+        totals.update(freq)
+        for w in freq:
+            pairs[w].update(freq)
     out = {}
-    for key in sorted(k for k, row in table.items() if sum(row.values()) >= min_ctx):
-        row = table[key]
-        if len(row) > top_k:
-            items = sorted(row.items(), key=lambda x: (-x[1], x[0]))[:top_k]
-        else:
-            items = row.items()
-        out[key] = dict(sorted(items))
+    for w, row in sorted(pairs.items()):
+        if df[w] < 8:
+            continue
+        weights = {}
+        for t, n in row.items():
+            if w != t and n >= 4:
+                lift = log((n + 10) / (df[w] * totals[t] / len(seqs) + 10))
+                if abs(lift) > 0.2:
+                    weights[t] = round(lift, 2)
+        top = sorted(weights, key=lambda t: -abs(weights[t]))[:64]
+        if top:
+            out[w] = {t: weights[t] for t in sorted(top)}
     return out
 
 
+def _fit(stories):
+    runs = [re.findall(rb'[A-Za-z]+|[^A-Za-z]+', story) for story in stories]
+    freq = Counter(w for s in runs for w in s)
+    vocab = [w for w, n in freq.most_common() if n >= 2]
+    tokens = [None, b'', b' '] + [w for w in vocab if not w.isalpha() and w != b' ']
+    first = len(tokens)
+    tokens += [w for w in vocab if w.isalpha()]
+    ids = {w: i for i, w in enumerate(tokens)}
+    seqs = [[ids.get(w, UNK if w.isalpha() else SPACE) for w in s] for s in runs]
+    del runs
+    groups = _classes(seqs, first, len(tokens))
+    alias = list(range(len(tokens)))
+    mid = Counter(w for s in seqs for p, w in zip(s, s[1:]) if p == SPACE)
+    names = {i: freq[w] for i, w in enumerate(tokens) if i >= first and w.istitle() and w != b'I'
+             and mid[i] >= 3 and 4 * mid[ids.get(w.lower(), -1)] <= mid[i]}
+    if names:
+        # Use a single lexical history for names. Keep the spelling for the story cache.
+        label = max(groups) + 1
+        tag = min(names)
+        for i in names:
+            alias[i], groups[i] = tag, label
+
+    # Cue words predict which other words are likely in this document.
+    topics = _topics(seqs, first)
+    counts, speech = Counter(), Counter()
+    quotes = {i for i, w in enumerate(tokens) if w and w.count(b'"') % 2}
+    skips = [defaultdict(Counter) for _ in range(3)]
+    for seq in seqs:
+        h, quoted = START, False
+        counts.update(seq)
+        for w in seq:
+            if quoted:
+                speech[w] += 1
+            quoted ^= w in quotes
+            if w >= first:
+                skips[0][h[-2]][w] += 1
+                skips[1][h[-3]][w] += 1
+                skips[2][h[-3], h[-1]][w] += 1
+            if w != SPACE:
+                h = h[1:] + (w,)
+    for i, table in enumerate(skips):
+        floor = (4, 4, 3)[i]
+        skips[i] = {h: {w: n for w, n in sorted(r.items()) if n >= floor}
+                    for h, r in sorted(table.items()) if max(r.values()) >= floor}
+    share = sum(speech.values()) / max(sum(counts.values()), 1)
+    if names:
+        counts[tag] = sum(names.values())
+        speech[tag] = sum(speech[i] for i in names)
+    q = min(0.999, max(0.001, share))
+    register = [[log(((speech[w] if inside else counts[w] - speech[w]) + 5 * p) / ((counts[w] + 5) * p))
+                 for w in range(len(tokens))] for inside, p in enumerate((1 - q, q))]
+    models = []
+    for gap, active in enumerate((range(first, len(tokens)), range(SPACE, first))):
+        lex, uni = _grams(seqs, first, alias, gap)
+        cls, prior = _grams(seqs, first, groups, gap)
+        marg = Counter()
+        for w in active:
+            marg[groups[w]] += uni.get(w, 0)
+        ratios = [(c, prior[c], p) for c, p in marg.items() if p]
+        norm = sum(counts[w] for w in active) or 1
+        raw = {w: counts[w] / norm for w in active}
+        bases = [[uni[w] * (raw[w] / uni[w])**(0.0 if gap else 0.10) * exp(reg[w]) if w in uni else 0.0
+                  for w in active] for reg in register]
+        models.append((active.start, lex, cls, uni, ratios, raw, bases))
+
+    # Repeated suffixes stop updating shorter contexts once their extension is known.
+    chars = defaultdict(dict)
+    for s in stories:
+        h = b''
+        for b in s:
+            for j in range(len(h), -1, -1):
+                row = chars[h[-j:] if j else b'']
+                row[b] = row.get(b, 0) + 1
+                if row[b] > 1:
+                    break
+            h = (h + bytes([b]))[-6:]
+    byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
+                  if len(h) <= 4 or sum(row.values()) > 1}
+    return tokens, groups, alias, names, topics, skips, register, models, byte_table
+
+
 class HLLM(BaseHLLM):
-    def __init__(self):
-        self.base = [1.0 / 256.0] * 256
-        self.tables = [{} for _ in MIN_COUNTS]
-        self.discount = [(0.62, 0.78, 0.86) for _ in MIN_COUNTS]
-        self.id2w = [b"", b"<NAME>", b"<EOS>", b"<Q>", b"<,>"]
-        self.w2id = {}
-        self.name_ids = set()
-        self.cap_ids = set()
-        self.content_ids = set()
-        self.w_uni = [0.0] * VOCAB_START
-        self.w1_kn = [0.0] * VOCAB_START
-        self.top_uni_kn = []
-        self.name_prior = []
-        self.w2_kn = {}
-        self.w3_kn = {}
-        self.w4_kn = {}
-        self.w5 = {}
-        self.sk1 = {}
-        self.sk2 = {}
-        self.sk13 = {}
-        self.d_word = ((0.62, 0.78, 0.86),) * 4
-        self.pmi_triggers = {}
-        self.pronoun_lifts = {}
-        self.pronoun_ids = []
-        self.openings = {}
-        self.boundary_counts = []
-        self.boundaries = {}
-        self.register_weights = [[1.0] * VOCAB_START for _ in range(2)]
-        self.w2c = list(range(VOCAB_START))
-        self.c_prior = [0.0] * (VOCAB_START + 1)
-        self.cc2 = {}
-        self.cc3 = {}
-        self.cc4 = {}
-        self.cc5 = {}
-        self.d_cc = ((0.62, 0.78, 0.86),) * 4
-        self.c_emit = {}
-        self._static_cache = {}
-        self.reset()
-
-    def _rebuild_runtime_index(self):
-        # Back off to the next shorter class suffix, starting with a weak prior.
-        self.boundaries = {}
-        prior = (0.90, 0.05, 0.035, 0.01, 0.005)
-        for table in self.boundary_counts:
-            for key, row in table.items():
-                shorter = self.boundaries.get(key[1:], prior)
-                denom = sum(row) + 5
-                self.boundaries[key] = tuple(
-                    (c + 5 * p) / denom for c, p in zip(row, shorter)
-                )
-        self.w2id = {w: idx for idx, w in enumerate(self.id2w) if idx >= VOCAB_START}
-        self.pronoun_ids = [
-            [self.w2id[w] for w in group if w in self.w2id] for group in PRONOUNS
-        ]
-        uni_src = self.w1_kn if any(self.w1_kn[VOCAB_START:]) else self.w_uni
-        self.top_uni_kn = sorted(
-            ((i, u) for i, u in enumerate(uni_src) if (i >= VOCAB_START or i == NAME_ID) and u > 0.0),
-            key=lambda x: (-x[1], x[0]),
-        )[:140]
-
-    def _fit_discourse(self, story_events, w2id):
-        """Learn word preferences for quoted speech and story-level pronoun associations."""
-        counts = [Counter(), Counter()]
-        cooccurrences = defaultdict(Counter)
-        total = Counter()
-        for events in story_events:
-            quoted = False
-            words = Counter()
-            for item in events:
-                if item == QUOTE_ID:
-                    quoted = not quoted
-                elif isinstance(item, bytes):
-                    counts[quoted][item] += 1
-                    words[item] += 1
-            pronouns = {i: sum(words[w] for w in group) for i, group in enumerate(PRONOUNS)}
-            total.update(pronouns)
-            for word in words:
-                if word in w2id:
-                    cooccurrences[w2id[word]].update(pronouns)
-
-        # Use log lifts so evidence can be accumulated with decay during prediction.
-        priors = [(total[i] + 1) / (sum(total.values()) + len(PRONOUNS))
-                  for i in range(len(PRONOUNS))]
-        self.pronoun_lifts = {}
-        for wid, row in cooccurrences.items():
-            n = sum(row.values())
-            if n > 35:
-                self.pronoun_lifts[wid] = tuple(
-                    math.log((row[i] + 10) / (n + 10 * len(priors)) / prior)
-                    for i, prior in enumerate(priors)
-                )
-
-        self.register_weights = [[1.0] * len(self.id2w) for _ in range(2)]
-        totals = [sum(row.values()) for row in counts]
-        for quoted, exponent in enumerate((0.5, 0.7)):
-            prior = (totals[quoted] + 1) / (sum(totals) + 2)
-            for word, wid in w2id.items():
-                n = counts[0][word] + counts[1][word]
-                if n >= 5:
-                    lift = (counts[quoted][word] + 4 * prior) / ((n + 4) * prior)
-                    self.register_weights[quoted][wid] = lift ** exponent
+    """Alternate letter runs and separator runs, then marginalize over their prefixes."""
 
     def train(self, stories):
-        # Stage 1: Order-14 byte PPM with packed-int singletons ((count << 8) | byte) and update exclusion.
-        counts = Counter()
-        openings = defaultdict(Counter)
-        tables = [{} for _ in MIN_COUNTS]
-        max_o = len(MIN_COUNTS) - 1
-        mask_max = MASK[-1]
-
-        for story in stories:
-            for i, byte in enumerate(story[:OPENING_BYTES]):
-                openings[story[:i]][byte] += 1
-            counts.update(story)
-            ctx = order = 0
-            for byte in story:
-                for k in range(order, 0, -1):
-                    tbl = tables[k]
-                    key = ctx & MASK[k]
-                    val = tbl.get(key)
-                    if val is None:
-                        tbl[key] = 256 | byte
-                    elif type(val) is int:
-                        b0 = val & 0xFF
-                        if b0 == byte:
-                            tbl[key] = val + 256
-                            break
-                        tbl[key] = {b0: val >> 8, byte: 1}
-                    else:
-                        c = val.get(byte, 0) + 1
-                        val[byte] = c
-                        if c > 1:
-                            break
-                ctx = ((ctx << 8) | byte) & mask_max
-                if order < max_o:
-                    order += 1
-
-        self.openings = {k: dict(row) for k, row in openings.items() if sum(row.values()) >= 2}
-        del openings
-        total = sum(counts.values()) + 256
-        self.base = [(counts[b] + 1) / total for b in range(256)]
-        self.discount = [discounts(t) for t in tables]
-        pruned = []
-        for k, minimum in enumerate(MIN_COUNTS):
-            # Sort only surviving contexts and release each unpruned table promptly.
-            table = tables[k]
-            keys = table.keys() if minimum <= 1 else (
-                x for x, row in table.items()
-                if (row >> 8 if type(row) is int else sum(row.values())) >= minimum
-            )
-            kept = {}
-            for x in sorted(keys):
-                row = table[x]
-                kept[x] = row if type(row) is int else dict(sorted(row.items()))
-            pruned.append(kept)
-            table.clear()
-        self.tables = pruned
-        del tables
-        gc.collect()
-
-        # Stage 2: Word 5-gram with IMKN continuation backoff, skip-grams, <NAME>, and PMI triggers.
-        word_counts = Counter()
-        mid_cap = Counter()
-        mid_tot = Counter()
-        story_events = []
-        story_endings = []
-
-        for story in stories:
-            ev = []
-            endings = bytearray()
-            sent_start = True
-            i, n = 0, len(story)
-            while i < n:
-                b = story[i]
-                if b in ALPHA:
-                    j = i + 1
-                    while j < n and story[j] in ALPHA:
-                        j += 1
-                    raw = story[i:j]
-                    lw = raw.lower()
-                    word_counts[lw] += 1
-                    if not sent_start:
-                        mid_tot[lw] += 1
-                        if raw[0] in UPPER:
-                            mid_cap[lw] += 1
-                    ev.append(lw)
-                    endings.append(story[j] if j < n else 0)
-                    sent_start = False
-                    i = j
-                else:
-                    if b in SENT_END:
-                        sent_start = True
-                        if not ev or ev[-1] != EOS_ID:
-                            ev.append(EOS_ID)
-                    elif b == QUOTE_B:
-                        ev.append(QUOTE_ID)
-                    elif b == COMMA_B:
-                        ev.append(COMMA_ID)
-                    i += 1
-            story_events.append(ev)
-            story_endings.append(endings)
-
-        cap_set = {w for w, tot in mid_tot.items() if tot >= 5 and (mid_cap[w] / tot) >= 0.75}
-        cap_set.add(b"i")
-        name_set = {w for w in cap_set if w != b"i"}
-
-        vocab = sorted(w for w, c in word_counts.items() if c >= 2)
-        self.id2w = [b"", b"<NAME>", b"<EOS>", b"<Q>", b"<,>"] + vocab
-        w2id = {w: idx + VOCAB_START for idx, w in enumerate(vocab)}
-        self._fit_discourse(story_events, w2id)
-        self.name_ids = {w2id[w] for w in name_set if w in w2id}
-        self.cap_ids = {w2id[w] for w in cap_set if w in w2id}
-        self.content_ids = {
-            w2id[w]
-            for w in vocab
-            if word_counts[w] >= 25 and w not in STOPWORDS and w not in name_set
-        }
-
-        tot_w_cnt = sum(word_counts[w] for w in vocab) + len(vocab)
-        self.w_uni = [0.0] * len(self.id2w)
-        if tot_w_cnt > 0:
-            for w in vocab:
-                self.w_uni[w2id[w]] = (word_counts[w] + 1.0) / tot_w_cnt
-
-        name_tot = sum(word_counts[w] for w in name_set if w in w2id) + len(self.name_ids)
-        self.name_prior = (
-            sorted(
-                ((w2id[w], (word_counts[w] + 1.0) / name_tot) for w in name_set if w in w2id),
-                key=lambda x: (-x[1], x[0]),
-            )[:80]
-            if name_tot > 0
-            else []
-        )
-
-        df = Counter()
-        cooc = defaultdict(Counter)
-        story_seqs = []
-        for ev in story_events:
-            seq = []
-            seen_content = set()
-            for item in ev:
-                if type(item) is int:
-                    seq.append(item)
-                else:
-                    wid = w2id.get(item, -1)
-                    if wid >= VOCAB_START:
-                        tgt = NAME_ID if wid in self.name_ids else wid
-                        if wid in self.content_ids:
-                            seen_content.add(wid)
-                        seq.append(tgt)
-                    else:
-                        seq.append(BOS)
-            story_seqs.append(seq)
-            cset = sorted(seen_content)
-            for a in cset:
-                df[a] += 1
-            if len(cset) <= 80:
-                for i_a, a in enumerate(cset):
-                    ca = cooc[a]
-                    for j_b in range(i_a + 1, len(cset)):
-                        b = cset[j_b]
-                        ca[b] += 1
-                        cooc[b][a] += 1
-        del story_events
-
-        w2, w3, w4, w5 = defaultdict(dict), defaultdict(dict), defaultdict(dict), defaultdict(dict)
-        sk1, sk2, sk13 = defaultdict(dict), defaultdict(dict), defaultdict(dict)
-        left_ctx = defaultdict(Counter)
-        right_ctx = defaultdict(Counter)
-
-        for seq in story_seqs:
-            p1 = p2 = p3 = p4 = BOS
-            for idx_t, tok in enumerate(seq):
-                if tok >= VOCAB_START or tok == NAME_ID:
-                    row = w2[p1]
-                    row[tok] = row.get(tok, 0) + 1
-                    if idx_t >= 1:
-                        row = w3[(p2, p1)]
-                        row[tok] = row.get(tok, 0) + 1
-                        row = sk1[p2]
-                        row[tok] = row.get(tok, 0) + 1
-                    if idx_t >= 2:
-                        row = w4[(p3, p2, p1)]
-                        row[tok] = row.get(tok, 0) + 1
-                        row = sk2[p3]
-                        row[tok] = row.get(tok, 0) + 1
-                        row = sk13[(p3, p1)]
-                        row[tok] = row.get(tok, 0) + 1
-                    if idx_t >= 3:
-                        row = w5[(p4, p3, p2, p1)]
-                        row[tok] = row.get(tok, 0) + 1
-                    if tok >= VOCAB_START:
-                        left_ctx[tok][p1] += 1
-                    if p1 >= VOCAB_START:
-                        right_ctx[p1][tok] += 1
-                elif p1 >= VOCAB_START:
-                    right_ctx[p1][tok] += 1
-                p4, p3, p2, p1 = p3, p2, p1, tok
-
-        # True Interpolated Modified Kneser-Ney (IMKN) continuation counts.
-        w1_kn_cnt = Counter()
-        for row in w2.values():
-            for tgt in row:
-                w1_kn_cnt[tgt] += 1
-        tot_kn1 = sum(w1_kn_cnt.values())
-        self.w1_kn = [0.0] * len(self.id2w)
-        if tot_kn1 > 0:
-            for wid, c in w1_kn_cnt.items():
-                self.w1_kn[wid] = c / tot_kn1
-
-        w2_kn = defaultdict(dict)
-        for (_, p1), row in w3.items():
-            dst = w2_kn[p1]
-            for tgt in row:
-                dst[tgt] = dst.get(tgt, 0) + 1
-
-        w3_kn = defaultdict(dict)
-        for (_, p2, p1), row in w4.items():
-            dst = w3_kn[(p2, p1)]
-            for tgt in row:
-                dst[tgt] = dst.get(tgt, 0) + 1
-
-        w4_kn = defaultdict(dict)
-        for (_, p3, p2, p1), row in w5.items():
-            dst = w4_kn[(p3, p2, p1)]
-            for tgt in row:
-                dst[tgt] = dst.get(tgt, 0) + 1
-
-        self.w2_kn = _prune_table(w2_kn, 1, 160) if w2_kn else _prune_table(w2, 1, 160)
-        self.w3_kn = _prune_table(w3_kn, 2, 80)
-        self.w4_kn = _prune_table(w4_kn, 2, 48)
-        self.w5 = _prune_table(w5, 2, 24)
-        self.sk1 = _prune_table(sk1, 3, 48)
-        self.sk2 = _prune_table(sk2, 4, 32)
-        self.sk13 = _prune_table(sk13, 3, 24)
-        self.d_word = (
-            discounts(self.w2_kn),
-            discounts(self.w3_kn),
-            discounts(self.w4_kn),
-            discounts(self.w5),
-        )
-        del w2, w3, w4, w5, w2_kn, w3_kn, w4_kn, sk1, sk2, sk13
-
-        n_docs = len(story_seqs)
-        pmi = {}
-        for a in sorted(cooc):
-            dfa = df[a]
-            if dfa < 25:
-                continue
-            scored = []
-            for b, cab in cooc[a].items():
-                if cab >= 8:
-                    val = math.log((cab * n_docs) / (dfa * df[b]))
-                    if val > 0.85:
-                        scored.append((val, b))
-            if scored:
-                scored.sort(key=lambda x: (-x[0], x[1]))
-                pmi[a] = [(b, round(v, 2)) for v, b in scored[:24]]
-        self.pmi_triggers = pmi
-        del cooc, df
-        gc.collect()
-
-        # Stage 3: 160 unsupervised distributional word classes + interpolated Class 5-gram.
-        all_ctx_freq = Counter()
-        for ctr in left_ctx.values():
-            all_ctx_freq.update(ctr)
-        top_feat = [
-            fid
-            for fid, _ in sorted(all_ctx_freq.items(), key=lambda x: (-x[1], x[0]))[:CLASS_CTX_DIM]
-        ]
-        feat_idx = {fid: i for i, fid in enumerate(top_feat)}
-        dim = 2 * CLASS_CTX_DIM
-
-        word_vecs = {}
-        for wid in range(VOCAB_START, len(self.id2w)):
-            if wid in self.name_ids:
-                continue
-            vec = {}
-            lc = left_ctx.get(wid)
-            if lc:
-                for fid, c in lc.items():
-                    fi = feat_idx.get(fid)
-                    if fi is not None:
-                        vec[fi] = math.log1p(c)
-            rc = right_ctx.get(wid)
-            if rc:
-                for fid, c in rc.items():
-                    fi = feat_idx.get(fid)
-                    if fi is not None:
-                        vec[CLASS_CTX_DIM + fi] = math.log1p(c)
-            if vec:
-                norm = math.sqrt(sum(v * v for v in vec.values()))
-                if norm > 1e-12:
-                    inv = 1.0 / norm
-                    word_vecs[wid] = [(k, v * inv) for k, v in sorted(vec.items())]
-        del left_ctx, right_ctx
-
-        cand_wids = [wid for wid in word_vecs if word_counts[self.id2w[wid]] >= 5]
-        if len(cand_wids) < 8:
-            cand_wids = list(word_vecs.keys())
-        freq_wids = sorted(cand_wids, key=lambda wid: (-word_counts[self.id2w[wid]], wid))
-        k_cls = min(N_WORD_CLASSES, len(freq_wids))
-
-        assign = {}
-        if k_cls > 0:
-            seeds = []
-            used_s = set()
-            n_top = min(32, k_cls)
-            for wid in freq_wids[:n_top]:
-                seeds.append(wid)
-                used_s.add(wid)
-            span = min(len(freq_wids), 2400)
-            rem_s = k_cls - len(seeds)
-            if rem_s > 0 and span > n_top:
-                step = max(1, (span - n_top) // rem_s)
-                for idx in range(n_top, span, step):
-                    if len(seeds) >= k_cls:
-                        break
-                    wid = freq_wids[idx]
-                    if wid not in used_s:
-                        seeds.append(wid)
-                        used_s.add(wid)
-            for wid in freq_wids:
-                if len(seeds) >= k_cls:
-                    break
-                if wid not in used_s:
-                    seeds.append(wid)
-                    used_s.add(wid)
-
-            centroids = [[0.0] * dim for _ in range(k_cls)]
-            for ci, wid in enumerate(seeds):
-                for k, v in word_vecs[wid]:
-                    centroids[ci][k] = v
-
-            for _ in range(6):
-                sums = [[0.0] * dim for _ in range(k_cls)]
-                for wid in freq_wids:
-                    vec = word_vecs[wid]
-                    best_c = 0
-                    best_dot = -2.0
-                    for ci in range(k_cls):
-                        cent = centroids[ci]
-                        d = 0.0
-                        for k, v in vec:
-                            d += v * cent[k]
-                        if d > best_dot:
-                            best_dot = d
-                            best_c = ci
-                    assign[wid] = best_c
-                    w_wt = math.log1p(word_counts[self.id2w[wid]])
-                    s_row = sums[best_c]
-                    for k, v in vec:
-                        s_row[k] += v * w_wt
-                for ci in range(k_cls):
-                    s_row = sums[ci]
-                    norm = math.sqrt(sum(x * x for x in s_row))
-                    if norm > 1e-9:
-                        inv = 1.0 / norm
-                        centroids[ci] = [x * inv for x in s_row]
-        del word_vecs
-
-        rare_cls = VOCAB_START + k_cls
-        w2c = [0] * len(self.id2w)
-        for i in range(VOCAB_START):
-            w2c[i] = i
-        for wid in range(VOCAB_START, len(self.id2w)):
-            if wid in self.name_ids:
-                w2c[wid] = NAME_ID
-            elif wid in assign:
-                w2c[wid] = VOCAB_START + assign[wid]
-            else:
-                w2c[wid] = rare_cls
-        self.w2c = w2c
-
-        n_total_cls = rare_cls + 1
-        c_cnt = [0] * n_total_cls
-        cc2 = defaultdict(dict)
-        cc3 = defaultdict(dict)
-        cc4 = defaultdict(dict)
-        cc5 = defaultdict(dict)
-        c_emit_raw = defaultdict(dict)
-        boundaries = [defaultdict(dict) for _ in BOUNDARY_MIN_COUNTS]
-
-        for seq, endings in zip(story_seqs, story_endings):
-            separators = iter(endings)
-            c1 = c2 = c3 = c4 = BOS
-            for idx_t, tok in enumerate(seq):
-                ct = w2c[tok]
-                # Unknown words also consume an ending. Punctuation events do not.
-                if tok not in (EOS_ID, COMMA_ID, QUOTE_ID):
-                    sep = next(separators)
-                    if sep in SEPARATORS:
-                        history = (c3, c2, c1, ct)
-                        for order, table in enumerate(boundaries, 1):
-                            row = table[history[-order:]]
-                            row[sep] = row.get(sep, 0) + 1
-                if tok >= VOCAB_START or tok == NAME_ID:
-                    c_cnt[ct] += 1
-                    row = cc2[c1]
-                    row[ct] = row.get(ct, 0) + 1
-                    if idx_t >= 1:
-                        row = cc3[(c2, c1)]
-                        row[ct] = row.get(ct, 0) + 1
-                    if idx_t >= 2:
-                        row = cc4[(c3, c2, c1)]
-                        row[ct] = row.get(ct, 0) + 1
-                    if idx_t >= 3:
-                        row = cc5[(c4, c3, c2, c1)]
-                        row[ct] = row.get(ct, 0) + 1
-                    er = c_emit_raw[ct]
-                    er[tok] = er.get(tok, 0) + 1
-                c4, c3, c2, c1 = c3, c2, c1, ct
-        del story_seqs, story_endings
-        self.boundary_counts = []
-        for minimum, table in zip(BOUNDARY_MIN_COUNTS, boundaries):
-            self.boundary_counts.append({
-                key: tuple(row.get(b, 0) for b in SEPARATORS)
-                for key, row in table.items() if sum(row.values()) >= minimum
-            })
-            table.clear()
-
-        tot_c = sum(c_cnt)
-        self.c_prior = [c / tot_c if tot_c > 0 else 0.0 for c in c_cnt]
-        self.cc2 = _prune_table(cc2, 1, 160)
-        self.cc3 = _prune_table(cc3, 2, 48)
-        self.cc4 = _prune_table(cc4, 3, 24)
-        self.cc5 = _prune_table(cc5, 4, 16)
-        self.d_cc = (
-            discounts(self.cc2, 0.15, 0.95, 1.50, 2.00),
-            discounts(self.cc3, 0.15, 0.95, 1.50, 2.00),
-            discounts(self.cc4, 0.15, 0.95, 1.50, 2.00),
-            discounts(self.cc5, 0.15, 0.95, 1.50, 2.00),
-        )
-        c_emit = {}
-        for ct in sorted(c_emit_raw):
-            row = c_emit_raw[ct]
-            tot_e = sum(row.values())
-            if tot_e > 0:
-                items = sorted(row.items(), key=lambda x: (-x[1], x[0]))[:28]
-                c_emit[ct] = [(wid, c / tot_e) for wid, c in items]
-        self.c_emit = c_emit
-        del cc2, cc3, cc4, cc5, c_emit_raw
-        gc.collect()
-
-        self._rebuild_runtime_index()
-        self._static_cache = {}
-        self.reset()
-
-    def reset(self):
-        self.order = 0
-        self.ctx = 0
-        self.sbuf = bytearray()
-        self.stables = [{} for _ in range(STORY_ORDER + 1)]
-        self.spos = {}
-        self.p1 = self.p2 = self.p3 = self.p4 = BOS
-        self.cur_word = bytearray()
-        self.sent_start = True
-        self.in_word = False
-        self.at_word_start = True
-        self.story_w_uni = {}
-        self.story_w_bi = {}
-        self.story_names = {}
-        self.last_seen = {}
-        self.quoted = False
-        self.pronoun_scores = [0.0] * len(PRONOUNS)
-        self.story_w_total = 0
-        self.story_content = set()
-        self.topic_scores = {}
-        self.active_cands = None
-
-    def _compute_class_dist(self):
-        w2c = self.w2c
-        c1 = w2c[self.p1]
-        c2 = w2c[self.p2]
-        c3 = w2c[self.p3]
-        c4 = w2c[self.p4]
-        d2, d3, d4, d5 = self.d_cc
-        pc = {}
-        w_rem = 1.0
-        for tbl, key, disc in (
-            (self.cc5, (c4, c3, c2, c1), d5),
-            (self.cc4, (c3, c2, c1), d4),
-            (self.cc3, (c2, c1), d3),
-            (self.cc2, c1, d2),
-        ):
-            row = tbl.get(key)
-            if not row or w_rem < 1e-4:
-                continue
-            inv = 1.0 / sum(row.values())
-            used = 0.0
-            for ct, c in row.items():
-                m = (c - disc[2 if c >= 3 else c - 1]) * inv
-                if m > 0.0:
-                    pc[ct] = pc.get(ct, 0.0) + w_rem * m
-                    used += m
-            w_rem *= max(1e-4, 1.0 - used)
-        if w_rem > 1e-4:
-            for ct, pr in enumerate(self.c_prior):
-                if pr > 0.0:
-                    pc[ct] = pc.get(ct, 0.0) + w_rem * pr
-        return pc
-
-    def _compute_word_dist(self):
-        d_w2, d_w3, d_w4, d_w5 = self.d_word
-        p = {}
-        w_rem = 1.0
-        for tbl, key, disc in (
-            (self.w5, (self.p4, self.p3, self.p2, self.p1), d_w5),
-            (self.w4_kn, (self.p3, self.p2, self.p1), d_w4),
-            (self.w3_kn, (self.p2, self.p1), d_w3),
-            (self.w2_kn, self.p1, d_w2),
-        ):
-            row = tbl.get(key)
-            if not row or w_rem < 1e-4:
-                continue
-            inv = 1.0 / sum(row.values())
-            used = 0.0
-            for wid, c in row.items():
-                m = (c - disc[2 if c >= 3 else c - 1]) * inv
-                if m > 0.0:
-                    p[wid] = p.get(wid, 0.0) + w_rem * m
-                    used += m
-            w_rem *= max(1e-4, 1.0 - used)
-
-        if w_rem > 0.01 and self.top_uni_kn:
-            for wid, u in self.top_uni_kn:
-                p[wid] = p.get(wid, 0.0) + w_rem * u
-
-        pc = self._compute_class_dist()
-
-        extras = []
-        extra_w = 0.0
-        r13 = self.sk13.get((self.p3, self.p1))
-        if r13:
-            inv = 0.06 / sum(r13.values())
-            extras.append({wid: c * inv for wid, c in r13.items()})
-            extra_w += 0.06
-        r1 = self.sk1.get(self.p2)
-        if r1:
-            inv = 0.07 / sum(r1.values())
-            extras.append({wid: c * inv for wid, c in r1.items()})
-            extra_w += 0.07
-        r2 = self.sk2.get(self.p3)
-        if r2:
-            inv = 0.04 / sum(r2.values())
-            extras.append({wid: c * inv for wid, c in r2.items()})
-            extra_w += 0.04
-
-        if pc and self.c_emit:
-            top_c = sorted(sorted(pc), key=pc.get, reverse=True)[:10]
-            em = {}
-            em_tot = 0.0
-            for ct in top_c:
-                p_ct = pc[ct]
-                el = self.c_emit.get(ct)
-                if el:
-                    for wid, pe in el:
-                        v = p_ct * pe
-                        em[wid] = em.get(wid, 0.0) + v
-                        em_tot += v
-            if em_tot > 1e-9:
-                inv = 0.05 / em_tot
-                extras.append({wid: v * inv for wid, v in em.items()})
-                extra_w += 0.05
-
-        if self.story_w_total >= 4:
-            bi = self.story_w_bi.get(self.p1)
-            if bi:
-                inv = 0.08 / sum(bi.values())
-                extras.append({wid: c * inv for wid, c in bi.items()})
-                extra_w += 0.08
-            uni_w = min(0.06, 0.004 * self.story_w_total)
-            inv = uni_w / self.story_w_total
-            extras.append({wid: c * inv for wid, c in self.story_w_uni.items()})
-            extra_w += uni_w
-
-        base_scale = max(0.25, 1.0 - extra_w)
-        merged = {wid: v * base_scale for wid, v in p.items()}
-        for src in extras:
-            for wid, v in src.items():
-                merged[wid] = merged.get(wid, 0.0) + v
-
-        # Apply class likelihood ratios and lexical preferences for dialogue/narration.
-        if pc:
-            register = self.register_weights[self.quoted]
-            w2c = self.w2c
-            c_prior = self.c_prior
-            factors = [1.0] * len(c_prior)
-            for ct, pr in enumerate(c_prior):
-                if pr > 0.0:
-                    ratio = (pc.get(ct, 0.0) + 0.04 * pr) / pr
-                    factors[ct] = min(12.0, max(0.1, ratio)) ** 0.42
-            for wid in merged:
-                merged[wid] *= factors[w2c[wid]] * register[wid]
-
-        # Favor recurring words, but temper the boost for very recent mentions.
-        if self.story_w_total >= 4:
-            for wid, c in self.story_w_uni.items():
-                age = self.story_w_total - self.last_seen[wid]
-                boost = math.sqrt(c) * (0.55 if age <= 5 else 0.7 if age <= 10 else 1.0)
-                if wid == NAME_ID:
-                    boost *= 1.5
-                else:
-                    ratio = c / (self.story_w_total * self.w_uni[wid])
-                    if ratio > 1.2:
-                        boost *= min(12.0, ratio ** 0.35)
-                merged[wid] *= boost
-
-        for score, group in zip(self.pronoun_scores, self.pronoun_ids):
-            scale = math.exp(max(-1.9, min(1.9, 0.7 * score - 0.1)))
-            for wid in group:
-                if wid in merged:
-                    merged[wid] *= scale
-
-        # Multiplicative PMI topic boost.
-        for wid, score in self.topic_scores.items():
-            if wid in merged:
-                merged[wid] *= math.exp(min(1.8, 0.18 * score))
-
-        name_mass = merged.pop(NAME_ID, 0.0)
-        if name_mass > 1e-6:
-            if self.story_names:
-                sn_tot = sum(self.story_names.values())
-                s_share = (1.0 - NEW_NAME_SHARE) * name_mass / sn_tot
-                for nid, c in self.story_names.items():
-                    merged[nid] = merged.get(nid, 0.0) + c * s_share
-                p_share = NEW_NAME_SHARE * name_mass
-            else:
-                p_share = name_mass
-            for nid, pr in self.name_prior:
-                merged[nid] = merged.get(nid, 0.0) + pr * p_share
-
-        if not merged:
-            return None
-        # Stable probability sort preserves ascending word ID on ties.
-        top = sorted(sorted(merged), key=merged.get, reverse=True)[:320]
-        tot = sum(merged[wid] for wid in top)
-        if tot <= 1e-9:
-            return None
-        inv = 1.0 / tot
-        cap_all = self.sent_start
-        return [
-            (self.id2w[wid], cap_all or (wid in self.cap_ids), merged[wid] * inv)
-            for wid in top
-            if wid >= VOCAB_START
-        ]
-
-    def update(self, byte):
-        pos = len(self.sbuf)
-        ctx = self.ctx
-        max_so = self.order if self.order < STORY_ORDER else STORY_ORDER
-        for k in range(max_so, 0, -1):
-            row = self.stables[k].setdefault(ctx & MASK[k], {})
-            row[byte] = row.get(byte, 0) + 1
-            if row[byte] > 1:
-                break
-        if pos >= 4:
-            key4 = ctx & MASK[4]
-            lst = self.spos.get(key4)
-            if lst is None:
-                self.spos[key4] = [pos]
-            else:
-                lst.append(pos)
-        self.sbuf.append(byte)
-
-        if byte in ALPHA:
-            if not self.in_word:
-                if self.active_cands is None and self.at_word_start:
-                    self.active_cands = self._compute_word_dist()
-                self.in_word = True
-                self.at_word_start = False
-                self.cur_word.clear()
-            pos_w = len(self.cur_word)
-            lb = byte + 32 if 65 <= byte <= 90 else byte
-            self.cur_word.append(lb)
-            if self.active_cands:
-                nxt = [
-                    cand for cand in self.active_cands
-                    if pos_w < len(cand[0]) and cand[0][pos_w] == lb
-                ]
-                if pos_w == 0:
-                    capitalized = byte in UPPER
-                    nxt = [
-                        (word, cap, p if cap == capitalized else p * 0.05)
-                        for word, cap, p in nxt
-                    ]
-                self.active_cands = nxt if nxt else None
-            self.sent_start = False
-        else:
-            # A separator can change context even when no word was consumed.
-            self.active_cands = None
-            if self.in_word:
-                wid = self.w2id.get(bytes(self.cur_word), -1)
-                if wid >= VOCAB_START:
-                    lifts = self.pronoun_lifts.get(wid)
-                    for i, score in enumerate(self.pronoun_scores):
-                        self.pronoun_scores[i] = 0.9 * score + (lifts[i] if lifts else 0.0)
-                    if wid in self.name_ids:
-                        for nid in self.story_names:
-                            self.story_names[nid] *= 0.92
-                        self.story_names[wid] = self.story_names.get(wid, 0.0) + 1.0
-                        tgt = NAME_ID
-                    else:
-                        tgt = wid
-                        if wid in self.content_ids and wid not in self.story_content:
-                            self.story_content.add(wid)
-                            for target, score in self.pmi_triggers.get(wid, ()):
-                                self.topic_scores[target] = self.topic_scores.get(target, 0.0) + score
-                    self.story_w_uni[tgt] = self.story_w_uni.get(tgt, 0) + 1
-                    self.last_seen[tgt] = self.story_w_total
-                    self.story_w_total += 1
-                    bi = self.story_w_bi.setdefault(self.p1, {})
-                    bi[tgt] = bi.get(tgt, 0) + 1
-                    cid = tgt
-                else:
-                    cid = BOS
-                self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, cid
-                self.cur_word.clear()
-                self.in_word = False
-            if byte in SENT_END:
-                self.sent_start = True
-                if self.p1 != EOS_ID:
-                    self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, EOS_ID
-            elif byte == QUOTE_B:
-                self.quoted = not self.quoted
-                self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, QUOTE_ID
-            elif byte == COMMA_B:
-                self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, COMMA_ID
-            self.at_word_start = byte in WORD_START_BYTES
-
-        self.ctx = ((self.ctx << 8) | byte) & MASK[-1]
-        if self.order < len(MIN_COUNTS) - 1:
-            self.order += 1
-
-    def _predict_static_byte(self):
-        # Reuse the dense low-order tail across many different long contexts.
-        # Cache only trained two-byte contexts, never a story-specific prediction.
-        if self.order < 2:
-            return self._ppm(self.order, 0, self.base)
-        key = self.ctx & MASK[2]
-        tail = self._static_cache.get(key)
-        if tail is None:
-            tail = self._ppm(2, 0, self.base)
-            if key in self.tables[2] and len(self._static_cache) < 4096:
-                self._static_cache[key] = tail
-        return self._ppm(self.order, 2, tail)
-
-    def _ppm(self, order, stop, base):
-        p = [0.0] * 256
-        weight = 1.0
-        ctx = self.ctx
-        for k in range(order, stop, -1):
-            if weight < 1e-7:
-                base = self.base
-                break
-            val = self.tables[k].get(ctx & MASK[k])
-            if val is None:
-                continue
-            d = self.discount[k]
-            if type(val) is int:
-                count = val >> 8
-                byte = val & 0xFF
-                mass = (count - d[2 if count >= 3 else count - 1]) / count
-                p[byte] += weight * mass
-                weight *= max(1e-6, 1.0 - mass)
-            else:
-                scale = 1.0 / sum(val.values())
-                used = 0.0
-                for byte, count in val.items():
-                    mass = (count - d[2 if count >= 3 else count - 1]) * scale
-                    p[byte] += weight * mass
-                    used += mass
-                weight *= max(1e-6, 1.0 - used)
-        return [q + weight * u for q, u in zip(p, base)]
-
-    def _adjust_separators(self, probs):
-        """Redistribute separator mass without changing the odds of continuing a word."""
-        wid = self.w2id.get(bytes(self.cur_word))
-        if wid is None:
-            return
-        cls = self.w2c
-        history = (cls[self.p3], cls[self.p2], cls[self.p1], cls[wid])
-        for start in range(len(history)):
-            dist = self.boundaries.get(history[start:])
-            if dist is not None:
-                mass = sum(probs[b] for b in SEPARATORS)
-                for b, p in zip(SEPARATORS, dist):
-                    probs[b] *= (0.08 + 0.92 * p * mass / probs[b]) ** 0.45
-                scale = mass / sum(probs[b] for b in SEPARATORS)
-                for b in SEPARATORS:
-                    probs[b] *= scale
-                break
-
-    def predict(self):
-        p_byte = self._predict_static_byte()
-
-        # 1) Within-story online byte PPM-D (log-linear) + longest suffix match (additive escape).
-        if len(self.sbuf) >= 4:
-            sp = None
-            s_mass = 0.0
-            ctx = self.ctx
-            w = 1.0
-            seen = set()
-            max_so = self.order if self.order < STORY_ORDER else STORY_ORDER
-            for k in range(max_so, 1, -1):
-                row = self.stables[k].get(ctx & MASK[k])
-                if not row or w < 1e-5:
-                    continue
-                tot = 0
-                novel = []
-                for b, c in row.items():
-                    if b not in seen:
-                        tot += c
-                        novel.append((b, c))
-                if not novel:
-                    continue
-                if sp is None:
-                    sp = {}
-                inv = 1.0 / tot
-                used = 0.0
-                for b, c in novel:
-                    m = (c - 0.5) * inv
-                    sp[b] = sp.get(b, 0.0) + w * m
-                    used += m
-                    seen.add(b)
-                w *= max(1e-5, 1.0 - used)
-                s_mass = 1.0 - w
-
-            match_b = -1
-            match_len = 0
-            positions = self.spos.get(ctx & MASK[4])
-            if positions:
-                buf = self.sbuf
-                n = len(buf)
-                for p_idx in reversed(positions[-16:]):
-                    l = 4
-                    i, j = p_idx - 5, n - 5
-                    while i >= 0 and j >= 0 and buf[i] == buf[j] and l < 36:
-                        l += 1
-                        i -= 1
-                        j -= 1
-                    if l > match_len:
-                        match_len = l
-                        match_b = buf[p_idx]
-
-            if sp is not None:
-                alpha = min(0.38, 0.28 * s_mass)
-                eps_s = 0.08
-                # Factor out the common escape probability and update only hits.
-                scale = (1.0 - eps_s) / (eps_s * s_mass)
-                for b, v in sp.items():
-                    p_byte[b] *= (1.0 + scale * v / p_byte[b]) ** alpha
-
-            if match_len >= 5 and match_b >= 0:
-                # A short suffix often matches a common word boundary by chance.
-                beta = min(0.30, 0.016 * (match_len - 4))
-                p_byte[match_b] += sum(p_byte) * beta / (1.0 - beta)
-
-        # A closing quote tends to follow punctuation, an opening one a space.
-        last = self.ctx & 255
-        if last in b'.,!? ':
-            if last != 32:
-                p_byte[QUOTE_B] *= 3.0 if self.quoted else 0.1
-            elif self.quoted:
-                p_byte[QUOTE_B] *= 0.05
-            if self.quoted:
-                p_byte[10] *= 0.08
-        elif self.in_word:
-            factor = 2.6 if self.quoted else 0.34
-            p_byte[ord("?")] *= factor
-            p_byte[ord("!")] *= factor
-            self._adjust_separators(p_byte)
-        # Project words onto the same scale, then normalize just once.
-        byte_total = sum(p_byte)
-
-        # 2) Prefix-consistent word-to-byte projection + log-linear Product-of-Experts fusion.
-        wp = None
-        w_weight = 0.0
-        if self.at_word_start:
-            if self.active_cands is None:
-                self.active_cands = self._compute_word_dist()
-            if self.active_cands:
-                alpha_mass = sum(p_byte[b] for b in ALPHA_LIST)
-                if alpha_mass > 0.15 * byte_total:
-                    wp = {}
-                    tot = 0.0
-                    for wb, is_cap, pr in self.active_cands:
-                        b0 = wb[0] - 32 if is_cap else wb[0]
-                        wp[b0] = wp.get(b0, 0.0) + pr
-                        tot += pr
-                    if tot > 1e-6:
-                        inv = alpha_mass / tot
-                        for b in wp:
-                            wp[b] *= inv
-                        w_weight = 0.54 if self.quoted else 0.67
-                        if self.sent_start:
-                            w_weight += 0.08
-                        if self.story_w_total < 8:
-                            w_weight += 0.10
-        elif self.in_word and self.active_cands:
-            pos_w = len(self.cur_word)
-            wp_alpha = {}
-            end_mass = 0.0
-            tot = 0.0
-            for wb, _, pr in self.active_cands:
-                if pos_w < len(wb):
-                    b = wb[pos_w]
-                    wp_alpha[b] = wp_alpha.get(b, 0.0) + pr
-                else:
-                    end_mass += pr
-                tot += pr
-            if tot > 1e-6 and (wp_alpha or end_mass > 0.0):
-                wp = {}
-                inv = byte_total / tot
-                for b, v in wp_alpha.items():
-                    wp[b] = v * inv
-                if end_mass > 0.0:
-                    non_alpha_mass = byte_total - sum(p_byte[b] for b in ALPHA_LIST)
-                    if non_alpha_mass > 1e-9 * byte_total:
-                        es = (end_mass * inv) / non_alpha_mass
-                        for b in NON_ALPHA:
-                            if p_byte[b] > 1e-7 * byte_total:
-                                wp[b] = p_byte[b] * es
-                # Candidates keep their original word probabilities after filtering.
-                # Trust the byte model more when little prefix mass survives.
-                w_weight = 0.20 + 0.55 * tot / (tot + 0.005)
-
-        if wp and w_weight > 0.0:
-            eps = 0.048
-            if self.at_word_start:
-                # Only letters participate in the word model at word start.
-                for b in ALPHA_LIST:
-                    ratio = wp.get(b, 0.0) / p_byte[b]
-                    p_byte[b] *= (eps + (1 - eps) * ratio) ** w_weight
-                # Preserve the byte model's total probability of starting a word.
-                scale = alpha_mass / sum(p_byte[b] for b in ALPHA_LIST)
-                for b in ALPHA_LIST:
-                    p_byte[b] *= scale
-            else:
-                scale = (1 - eps) / eps
-                for b, v in wp.items():
-                    p_byte[b] *= (1 + scale * v / p_byte[b]) ** w_weight
-            byte_total = sum(p_byte)
-        # A story boundary carries information absent from ordinary byte suffixes.
-        if len(self.sbuf) < OPENING_BYTES:
-            row = self.openings.get(bytes(self.sbuf))
-            if row:
-                scale = byte_total / (1 + len(row))
-                for b, count in row.items():
-                    p_byte[b] += scale * count
-                byte_total = sum(p_byte)
-        inv = 1.0 / byte_total
-        return [x * inv for x in p_byte]
+        self._install(_fit(stories))
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = (
-            self.base,
-            self.tables,
-            self.discount,
-            self.id2w,
-            sorted(self.name_ids),
-            sorted(self.cap_ids),
-            sorted(self.content_ids),
-            self.w_uni,
-            self.w1_kn,
-            self.name_prior,
-            self.w2_kn,
-            self.w3_kn,
-            self.w4_kn,
-            self.w5,
-            self.sk1,
-            self.sk2,
-            self.sk13,
-            self.d_word,
-            self.pmi_triggers,
-            self.w2c,
-            self.c_prior,
-            self.cc2,
-            self.cc3,
-            self.cc4,
-            self.cc5,
-            self.d_cc,
-            self.c_emit,
-            self.pronoun_lifts,
-            self.register_weights,
-            self.openings,
-            self.boundary_counts,
-        )
-        path.write_bytes(zlib.compress(pickle.dumps((ARTIFACT_FORMAT, payload), protocol=5)))
+        path.write_bytes(FORMAT + lzma.compress(pickle.dumps(self.state, protocol=5), preset=6))
 
     @classmethod
     def load(cls, path):
+        """Only load trusted local artifacts. The payload uses pickle."""
         raw = path.read_bytes()
-        try:
-            state = pickle.loads(zlib.decompress(raw))
-        except Exception as exc:
-            raise ValueError(
-                "Incompatible or corrupted model artifact. Run scripts/generate.py with --retrain."
-            ) from exc
-        if not isinstance(state, tuple) or len(state) != 2 or state[0] != ARTIFACT_FORMAT:
-            raise ValueError("Incompatible model artifact. Run scripts/generate.py with --retrain.")
+        if not raw.startswith(FORMAT):
+            raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        (
-            model.base,
-            model.tables,
-            model.discount,
-            model.id2w,
-            name_ids_list,
-            cap_ids_list,
-            content_ids_list,
-            model.w_uni,
-            model.w1_kn,
-            model.name_prior,
-            model.w2_kn,
-            model.w3_kn,
-            model.w4_kn,
-            model.w5,
-            model.sk1,
-            model.sk2,
-            model.sk13,
-            model.d_word,
-            model.pmi_triggers,
-            model.w2c,
-            model.c_prior,
-            model.cc2,
-            model.cc3,
-            model.cc4,
-            model.cc5,
-            model.d_cc,
-            model.c_emit,
-            model.pronoun_lifts,
-            model.register_weights,
-            model.openings,
-            model.boundary_counts,
-        ) = state[1]
-        model.name_ids = set(name_ids_list)
-        model.cap_ids = set(cap_ids_list)
-        model.content_ids = set(content_ids_list)
-        model._rebuild_runtime_index()
-        model._static_cache = {}
-        model.reset()
+        model._install(pickle.loads(lzma.decompress(raw[len(FORMAT):])))
         return model
+
+    def _install(self, state):
+        self.state = state
+        (tokens, self.groups, self.alias, names, self.topics, skips,
+         self.register, models, self.chars) = state
+        self.ids = {w: i for i, w in enumerate(tokens)}
+        total = sum(names.values())
+        self.class_count = max(self.groups) + 1
+        self.names = {w: c / total for w, c in names.items()}
+        self.tag = min(names, default=UNK)
+        self.models = []
+        for first, lex, cls, uni, ratios, raw, bases in models:
+            index = defaultdict(list)
+            pairs = []
+            for j in range(len(bases[0])):
+                token = tokens[first + j]
+                pairs.append((token[0], self.groups[first + j]))
+                index[token[0]].append((token, j, self.groups[first + j]))
+            self.models.append((first, lex, cls, uni, ratios, raw, bases, pairs, dict(index)))
+        first, raw = models[0][0], models[0][5]
+        self.skips = []
+        for table, power, prior in zip(skips, (0.15, 0.17, 0.075), (100, 100, 8)):
+            factors = {}
+            for h, row in table.items():
+                scale = sum(row.values()) + prior
+                factors[h] = [(w - first, (1 + n / (scale * raw[w]))**power) for w, n in row.items()]
+            self.skips.append(factors)
+        self.reset()
+
+    def reset(self):
+        """Every story starts with an empty cache and the same prior over channels."""
+        self.history = START
+        self.quoted = False
+        self.count = Counter()
+        self.bigram = Counter()
+        self.seen = {}
+        self.mentions = {}
+        self.topic = {}
+        self.position = 0
+        self.prefix = self.suffix = b''
+        self.pool = []
+        self.local = {}
+        self.following = self.forecast = None
+        self.escape = 0.2
+
+    @staticmethod
+    def _backoff(table, history):
+        """Interpolate discounted counts, leaving residual mass for the unigram prior."""
+        mass, extra = 1.0, {}
+        for start in range(len(history)):
+            row = table.get(history[start:])
+            if row:
+                scale = mass / sum(row.values())
+                used = 0.0
+                for w, count in row.items():
+                    gain = count - (0.78 if count == 1 else 1.15 if count == 2 else 1.4)
+                    extra[w] = extra.get(w, 0.0) + gain * scale
+                    used += gain
+                mass -= used * scale
+        extra.pop(UNK, None)
+        return extra, mass
+
+    def _adapt(self, weights, first, raw, h, register, factor):
+        # Recurrence is stronger evidence for a rare word than a common one.
+        length = 0.68 * log((self.position + 10) / 100)
+        for w, n in self.count.items():
+            boost = 1.5 * log1p(n) - 1.25 - 0.8 * log(100 * raw[w]) - length
+            boost += 0.5 * log1p(self.bigram[h[-1], w]) - 0.38 * register[w]
+            boost -= 0.7 * (self.position - self.seen[w] < 5)
+            weights[w - first] *= exp(boost)
+        for w, boost in self.topic.items():
+            weights[w - first] *= boost
+        for table, key in zip(self.skips, (h[-2], h[-3], (h[-3], h[-1]))):
+            for j, boost in table.get(key, ()):
+                weights[j] *= boost
+        # Most of the name probability goes to characters already in this story.
+        if self.names:
+            mass = weights[self.tag - first]
+            prior = mass
+            if self.mentions:
+                mass *= 3
+                prior = 0.05 * mass
+            for w, p in self.names.items():
+                weights[w - first] = prior * p
+            if self.mentions:
+                recent = (mass - prior) * factor[self.groups[self.tag]] / sum(self.mentions.values())
+                return [(name, recent * c) for name, c in self.mentions.items()]
+        return []
+
+    def _next_run(self):
+        # Consider the boundary hypothesis without committing to it.
+        if self.following is not None:
+            return self.following
+        gap = self.prefix.isalpha()
+        prev = self.ids.get(self.prefix, UNK if gap else SPACE)
+        if prev == UNK and self.prefix.istitle():
+            prev = self.tag
+        h = self.history if prev == SPACE else self.history[1:] + (prev,)
+        q = self.quoted ^ bool(self.prefix.count(b'"') % 2)
+        first, lex, cls, uni, ratios, raw, bases, pairs, index = self.models[gap]
+        # Combine lexical evidence with the relative lift of its learned class.
+        word, tail = self._backoff(lex, tuple(self.alias[w] for w in h))
+        group, rem = self._backoff(cls, tuple(self.groups[w] for w in h))
+        lift = [0.0] * self.class_count
+        factor = [1.0] * self.class_count
+        for i, p, v in ratios:
+            lift[i] = log((group.get(i, 0) + rem * p) / v)
+            factor[i] = exp((0.36 if gap else 0.40) * lift[i])
+        weights = bases[q].copy()
+        power = 0.56 if gap else 0.62 if self.position >= 8 else 0.69
+        reg = self.register[q]
+        for w, v in word.items():
+            r = v / (tail * uni[w])
+            adj = 0.45 - 0.4 * reg[w] if gap else 1.15 - 0.65 * reg[w] - 0.15 * lift[self.groups[w]]
+            weights[w - first] *= (1 + r)**power * exp(adj * r / (1 + r))
+        recent = [] if gap else self._adapt(weights, first, raw, h, reg, factor)
+        starts = [0.0] * 256
+        for (b, c), v in zip(pairs, weights):
+            starts[b] += v * factor[c]
+        for token, v in recent:
+            starts[token[0]] += v
+        self.following = starts, weights, index, factor, recent, prev, h, q
+        return self.following
+
+    def predict(self):
+        """Share next-byte mass between longer tokens and possible run endings."""
+        if self.forecast is not None:
+            return self.forecast[0][:]
+        n = len(self.prefix)
+        end = 0.0 if n else 1.0
+        run = defaultdict(float)
+        for token, v in self.pool:
+            if len(token) == n:
+                end += v
+            else:
+                run[token[n]] += v
+        if end:
+            starts = self._next_run()[0]
+            scale = end / (sum(starts) or 1.0)
+            for b, v in enumerate(starts):
+                if v:
+                    run[b] += scale * v
+
+        # A spelling model gives unseen words a path through the prefix tree.
+        base, mass = [1e-11] * 256, 1.0
+        for j in range(min(len(self.suffix), 6), -1, -1):
+            row = self.chars.get(self.suffix[-j:] if j else b'')
+            if row:
+                scale = mass / (sum(row.values()) + 0.6 * len(row))
+                for b, v in row.items():
+                    base[b] += scale * v
+                mass = scale * 0.6 * len(row)
+        char = base.copy()
+        match = None
+        for j in range(len(self.suffix), 1, -1):
+            match = self.local.get(self.suffix[-j:])
+            if match:
+                scale = 0.4 / sum(match.values())
+                for b, v in match.items():
+                    char[b] += v * scale
+                break
+        total = sum(run.values())
+        if total:
+            p = [0.003 * x for x in char]
+            for b, v in run.items():
+                p[b] += (v / total)**0.93 * base[b]**0.07
+        else:
+            p = char.copy()
+        if match:
+            scale = 8 * sum(p) / sum(match.values())
+            for b, v in match.items():
+                p[b] *= (1 + v * scale / p[b])**0.075
+        a, b = (1 - self.escape) / sum(p), self.escape / sum(char)
+        probs = [a * x + b * y for x, y in zip(p, char)]
+        self.forecast = probs[:], char, b
+        return probs
+
+    def update(self, byte):
+        if self.forecast is None:
+            self.predict()
+        probs, char, share = self.forecast
+        # Posterior probability of the byte model, with a small chance of switching.
+        self.escape = 0.999 * (share * char[byte] / probs[byte]) + 0.0001
+        for n in range(2, len(self.suffix) + 1):
+            row = self.local.setdefault(self.suffix[-n:], {})
+            row[byte] = row.get(byte, 0) + 1
+        piece = bytes([byte])
+        self.suffix = (self.suffix + piece)[-9:]
+        # A change of run type commits exactly one previously hypothetical boundary.
+        if not self.prefix or self.prefix.isalpha() != piece.isalpha():
+            _, weights, index, factor, recent, w, h, q = self._next_run()
+            if self.prefix.isalpha():
+                if w and w not in self.seen:
+                    for t, v in self.topics.get(w, {}).items():
+                        lift = self.topic.get(t, 1.0) * exp(0.18 * v)
+                        self.topic[t] = min(exp(1.08), max(exp(-1.08), lift))
+                if w in self.names:
+                    for t in self.mentions:
+                        self.mentions[t] *= 0.9
+                    self.mentions[self.prefix] = self.mentions.get(self.prefix, 0.0) + 1
+                elif w:
+                    self.count[w] += 1
+                    self.bigram[self.history[-1], w] += 1
+                self.seen[w] = self.position
+                self.position += 1
+            self.history, self.quoted = h, q
+            self.pool = [(tok, weights[i] * factor[c]) for tok, i, c in index.get(byte, ())]
+            self.pool.extend((tok, v) for tok, v in recent if tok[0] == byte)
+            self.prefix = b''
+        else:
+            n = len(self.prefix)
+            self.pool = [(tok, v) for tok, v in self.pool if len(tok) > n and tok[n] == byte]
+        self.prefix += piece
+        self.forecast = self.following = None
