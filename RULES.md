@@ -34,6 +34,8 @@ Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.
 - **Primary metric**: **`val_bpb`** (validation bits per UTF-8 byte, **lower is better**).
   - Evaluated strictly byte-by-byte via `reset()` → `predict()` → `update(b)`.
   - Tokenizer-agnostic: models may operate over bytes, characters, words, BPE, or trees internally, as long as `predict()` outputs a valid 256-entry probability distribution over the next byte.
+- **Record eligibility**: `--save-record` requires `hl_lm.model:HLLM`, no story limits, and the canonical story counts and SHA-256 digests pinned in the evaluator. New records include both split hashes (UTF-8 with LF line endings, including separators). `--skip-samples` only disables sample generation. Other model entry points, limited runs and modified datasets are for debugging.
+- **Reset check**: The evaluator compares the trained model and an independent reload on up to eight sampled stories in opposite orders, checking each loss separately. A second reload starts the timed evaluation. The sample cannot establish correctness on every story.
 - **Compute**: No hardware or compute limit for v0.1 — just report your hardware and runtime honestly in the PR.
 
 ---
@@ -42,7 +44,7 @@ Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.
 
 1. **Improve the record**: Your PR must beat current `main` on `val_bpb` by at least **`0.005` bpb** — *or* achieve equal/better `val_bpb` while cutting `artifact_bytes` by ≥ 20% or speeding up `eval_bytes_per_sec` by ≥ 2×.
 2. **Keep it clean (no Franken-ensembles)**: Do not blindly ensemble unrelated past approaches just to scrape tiny deltas. Each merged record should contribute a clear algorithmic or engineering improvement.
-3. **Do not touch the harness**: Model PRs may only modify `hl_lm/` (and add a new `records/NNN_*.json` + update the leaderboard row in `README.md`). Do not modify `scripts/prepare_data.py`, `scripts/eval.py`, `hl_lm/interface.py`, or `tests/test_rules.py`.
+3. **Do not touch the harness**: Model PRs may only modify `hl_lm/` (and add a new `records/NNN_*.json` + update the leaderboard row in `README.md`). CI rejects changes to `scripts/prepare_data.py`, `scripts/eval.py`, `hl_lm/interface.py`, `tests/test_rules.py` and `tests/test_evaluator.py`.
 4. **Pass all checks offline**:
    ```bash
    python3 -m unittest discover -s tests -v
