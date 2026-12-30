@@ -1,150 +1,81 @@
-"""Record #0 Starting Baseline: Pure-Python Interpolated Order-3 Byte N-gram.
-
-This file is the canonical entry point for contributors.
-Replace or improve `HLLM` while keeping the `BaseHLLM` contract and `RULES.md`.
-"""
-
-from __future__ import annotations
-
-import array
+"""Order-14 byte PPM with update exclusion and per-order discounts."""
 import pickle
 import zlib
-from collections import Counter, defaultdict
-from collections.abc import Sequence
-from pathlib import Path
+from collections import Counter
 
 from .interface import BaseHLLM
 
-# Linear interpolation weights for order 3, 2, 1 backoff toward smoothed unigram.
-W3 = 0.72
-W2 = 0.65
-W1 = 0.60
-MIN_COUNT_3 = 2  # Prune singleton 3-byte contexts to keep artifact compact.
+MIN_COUNTS = (0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4)
+MASK = tuple((1 << (8 * k)) - 1 for k in range(len(MIN_COUNTS)))
+
+
+def discounts(table):
+    n = Counter(c for row in table.values() for c in row.values() if c <= 4)
+    if not n[1] or not n[2]:
+        return 0.62, 0.78, 0.86
+    y = n[1] / (n[1] + 2 * n[2])
+    a = 1 - 2 * y * (n[2] / n[1])
+    b = 2 - 3 * y * (n[3] / n[2]) if n[3] else a + 0.15
+    c = 3 - 4 * y * (n[4] / n[3]) if n[3] and n[4] else b + 0.08
+    a = max(0.35, min(0.92, a))
+    b = max(a, min(1.45, b))
+    return a, b, max(b, min(1.85, c))
 
 
 class HLLM(BaseHLLM):
-    """Simple interpolated byte-level 3-gram baseline (pure Python stdlib)."""
-
-    def __init__(self) -> None:
-        self.p0: tuple[float, ...] = (1.0 / 256.0,) * 256
-        # Integer-packed context tables: ctx_int -> (total_count, {next_byte: count})
-        self.c1: dict[int, tuple[int, dict[int, int]]] = {}
-        self.c2: dict[int, tuple[int, dict[int, int]]] = {}
-        self.c3: dict[int, tuple[int, dict[int, int]]] = {}
-
-        # Per-story rolling state (last up to 3 bytes packed into ctx_len & ctx_int).
-        self._len: int = 0
-        self._ctx: int = 0
-        # Read-only cache mapping (ctx_len, ctx_int) -> 256-entry probability array.
-        self._cache: dict[tuple[int, int], array.array] = {}
-
-    def train(self, stories: Sequence[bytes]) -> None:
-        u0 = [1] * 256  # Laplace-smoothed unigram counts
-        t1: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        t2: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        t3: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-
+    def train(self, stories):
+        counts = Counter()
+        self.tables = [{} for _ in MIN_COUNTS]
         for story in stories:
-            if not story:
-                continue
-            for b, cnt in Counter(story).items():
-                u0[b] += cnt
-
-            b1 = b2 = b3 = -1
-            for b in story:
-                if b1 >= 0:
-                    t1[b1][b] += 1
-                    if b2 >= 0:
-                        k2 = (b2 << 8) | b1
-                        t2[k2][b] += 1
-                        if b3 >= 0:
-                            t3[(b3 << 16) | k2][b] += 1
-                b3 = b2
-                b2 = b1
-                b1 = b
-
-        total0 = float(sum(u0))
-        self.p0 = tuple(c / total0 for c in u0)
-
-        self.c1 = {k: (sum(d.values()), dict(d)) for k, d in t1.items()}
-        self.c2 = {k: (sum(d.values()), dict(d)) for k, d in t2.items()}
-        self.c3 = {
-            k: (tot, dict(d))
-            for k, d in t3.items()
-            if (tot := sum(d.values())) >= MIN_COUNT_3
-        }
-        self._cache.clear()
+            counts.update(story)
+            self.reset()
+            for byte in story:
+                for k in range(self.order, 0, -1):
+                    row = self.tables[k].setdefault(self.ctx & MASK[k], {})
+                    row[byte] = row.get(byte, 0) + 1
+                    if row[byte] > 1:  # Only novel continuations update shorter contexts.
+                        break
+                self.update(byte)
+        total = sum(counts.values()) + 256
+        self.base = [(counts[b] + 1) / total for b in range(256)]
+        self.discount = [discounts(t) for t in self.tables]
+        for k, minimum in enumerate(MIN_COUNTS):
+            if minimum > 1:
+                self.tables[k] = {x: r for x, r in self.tables[k].items() if sum(r.values()) >= minimum}
         self.reset()
 
-    def save(self, path: Path) -> None:
+    def reset(self):
+        self.order = self.ctx = 0
+
+    def update(self, byte):
+        self.ctx = ((self.ctx << 8) | byte) & MASK[-1]
+        self.order = min(self.order + 1, len(MIN_COUNTS) - 1)
+
+    def predict(self):
+        p, weight = [0.0] * 256, 1.0
+        for k in range(self.order, 0, -1):
+            row = self.tables[k].get(self.ctx & MASK[k])
+            if not row or weight < 1e-7:
+                continue
+            scale, used = 1 / sum(row.values()), 0.0
+            for byte, count in row.items():
+                mass = (count - self.discount[k][min(count, 3) - 1]) * scale
+                p[byte] += weight * mass
+                used += mass
+            weight *= max(1e-6, 1 - used)
+        return [q + weight * u for q, u in zip(p, self.base)]
+
+    def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"p0": self.p0, "c1": self.c1, "c2": self.c2, "c3": self.c3}
-        raw = zlib.compress(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL), level=6)
-        path.write_bytes(raw)
+        state = self.base, self.tables, self.discount
+        path.write_bytes(zlib.compress(pickle.dumps(state, protocol=5)))
 
     @classmethod
-    def load(cls, path: Path) -> "HLLM":
-        payload = pickle.loads(zlib.decompress(path.read_bytes()))
+    def load(cls, path):
+        state = pickle.loads(zlib.decompress(path.read_bytes()))
+        if not isinstance(state, tuple) or len(state) != 3:
+            raise ValueError("Incompatible model. Run scripts/generate.py with --retrain.")
         model = cls()
-        model.p0 = payload["p0"]
-        model.c1 = payload["c1"]
-        model.c2 = payload["c2"]
-        model.c3 = payload["c3"]
+        model.base, model.tables, model.discount = state
         model.reset()
         return model
-
-    def reset(self) -> None:
-        self._len = 0
-        self._ctx = 0
-
-    def _compute_probs(self, n: int, ctx: int) -> array.array:
-        probs = array.array("d", self.p0)
-
-        if n >= 1:
-            entry = self.c1.get(ctx & 0xFF)
-            if entry is not None:
-                tot, counts = entry
-                inv = W1 / tot
-                rem = 1.0 - W1
-                for i in range(256):
-                    probs[i] *= rem
-                for b, cnt in counts.items():
-                    probs[b] += cnt * inv
-
-        if n >= 2:
-            entry = self.c2.get(ctx & 0xFFFF)
-            if entry is not None:
-                tot, counts = entry
-                inv = W2 / tot
-                rem = 1.0 - W2
-                for i in range(256):
-                    probs[i] *= rem
-                for b, cnt in counts.items():
-                    probs[b] += cnt * inv
-
-        if n >= 3:
-            entry = self.c3.get(ctx & 0xFFFFFF)
-            if entry is not None:
-                tot, counts = entry
-                inv = W3 / tot
-                rem = 1.0 - W3
-                for i in range(256):
-                    probs[i] *= rem
-                for b, cnt in counts.items():
-                    probs[b] += cnt * inv
-
-        return probs
-
-    def predict(self) -> Sequence[float]:
-        key = (self._len, self._ctx)
-        probs = self._cache.get(key)
-        if probs is None:
-            probs = self._compute_probs(self._len, self._ctx)
-            if len(self._cache) < 65_536:
-                self._cache[key] = probs
-        return probs
-
-    def update(self, byte: int) -> None:
-        self._ctx = ((self._ctx << 8) | byte) & 0xFFFFFF
-        if self._len < 3:
-            self._len += 1
