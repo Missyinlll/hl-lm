@@ -46,6 +46,8 @@ python3 scripts/eval.py
 python3 scripts/generate.py --prompt "Once upon a time, there was a little girl named Lily who "
 ```
 
+For a quick local run, use `python3 scripts/eval.py --max-train-stories 20 --max-val-stories 2`. Story limits, custom model entry points and noncanonical splits produce `hl-lm-v0.1-debug` results. Only full runs with the default model and verified splits can use `--save-record`.
+
 ---
 
 ## Sample Output Evolution
@@ -71,7 +73,7 @@ Read the full rules in [`RULES.md`](RULES.md). In short:
    - **Allowed**: N-grams, Kneser-Ney, PPM, suffix trees/automata, context mixing, grammar/MDL compression, symbolic/program search, retrieval, within-story dynamic caches, decision trees/GBDT, linear/ridge/logistic models, kernel methods, SVD/PCA/spectral methods, and compiled C/C++/Rust/NumPy/SciPy code.
    - **Allowed at development time**: any human intelligence or Coding Agent.
 2. **Causal & Tokenizer-Agnostic**: Models implement `BaseHLLM` (`train`, `save`, `load`, `reset`, `predict() -> 256 probs`, `update(byte)`). Internally you can use bytes, characters, words, BPE, syntax trees, or state machines — `scripts/eval.py` scores exact causal UTF-8 **`val_bpb`**.
-3. **Strict Anti-Cheat Enforcement**: `scripts/eval.py` statically audits `hl_lm/` for deep-learning/API imports, blocks network sockets during train & eval, reloads from disk, verifies `sum(probs) == 1.0` at every byte, and verifies per-story `reset()` order-invariance so models cannot leak validation state across stories.
+3. **Reproducibility checks**: `scripts/eval.py` checks imports, blocks common Python socket calls, validates byte probabilities and compares individual story losses across two orders on a deterministic sample. Scoring starts from a fresh artifact load. These checks catch common mistakes. Contributors remain responsible for compliance, and maintainers should rerun submissions in an isolated environment.
 4. **Simple Merge Bar**: Beat current `main` by **`≥ 0.005` bpb** (or match/beat `val_bpb` with ≥ 20% smaller artifact or ≥ 2× faster eval), without Franken-ensembling unrelated past models and without modifying the immutable harness files.
 
 ---

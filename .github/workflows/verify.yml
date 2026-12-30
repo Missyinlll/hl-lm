@@ -10,6 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject changes to immutable benchmark files on PRs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # HEAD is the PR merge commit. Treat renames as deletion plus addition.
+          git diff --exit-code --name-status --no-renames "$BASE_SHA" HEAD -- \
+            scripts/prepare_data.py scripts/eval.py hl_lm/interface.py \
+            tests/test_rules.py tests/test_evaluator.py
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -21,13 +33,6 @@ jobs:
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
           fi
-
-      - name: Check immutable harness files on PRs
-        if: github.event_name == 'pull_request'
-        run: |
-          echo "Checking changed files (informational)..."
-          git fetch origin "${{ github.base_ref }}" --depth=1
-          git diff --name-only "origin/${{ github.base_ref }}...HEAD"
 
       - name: Run compliance, causality, offline, and reset invariance tests
         run: python3 -m unittest discover -s tests -v

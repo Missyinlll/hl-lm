@@ -24,5 +24,5 @@ python3 scripts/eval.py --save-record records/NNN_your_idea.json
 1. **Zero Neural Networks**: No MLP/RNN/LSTM/CNN/Transformer/SSM, no backpropagation, no pretrained weights/embeddings, no external APIs, no `torch`/`jax`/`tensorflow`/`transformers`/`onnxruntime`.
 2. **Permissive Non-Neural Methods Allowed**: Statistical N-grams, Kneser-Ney, PPM, suffix trees/automata, context mixing, grammar/MDL compression, program synthesis, symbolic rules, decision trees/GBDT, linear/ridge/logistic models, kernel methods, SVD/PCA/spectral features, retrieval, and within-story dynamic caches (must reset cleanly on `reset()`).
 3. **Train ONLY on `data/train.txt`**: Never read `data/val.txt` during training, never hardcode phrases from `val.txt`, and never mutate trained weights during `update()`.
-4. **Do NOT edit immutable harness files**: Leave `scripts/prepare_data.py`, `scripts/eval.py`, `hl_lm/interface.py`, and `tests/test_rules.py` untouched.
+4. **Do NOT edit immutable harness files**: Leave `scripts/prepare_data.py`, `scripts/eval.py`, `hl_lm/interface.py`, `tests/test_rules.py`, and `tests/test_evaluator.py` untouched.
 5. **Merge bar**: Improve `val_bpb` by at least `0.005` over `main` (or match/beat `val_bpb` with ≥ 20% smaller artifact or ≥ 2× faster eval), without Franken-ensembling unrelated past models.

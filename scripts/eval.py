@@ -3,9 +3,9 @@
 Do NOT modify this file in model PRs.
 Runs:
   1. Static AST & runtime import audit (Zero Neural Networks / Zero LLM APIs).
-  2. Offline execution enforcement (blocks socket connections during train & eval).
+  2. Block common Python socket calls during train & eval.
   3. Train -> Save -> Reload roundtrip verification + artifact/code size accounting.
-  4. Order-invariance anti-leakage check (proves `reset()` clears per-story state).
+  4. Sampled per-story order-invariance checks before scoring a fresh load.
   5. Strict causal byte-by-byte evaluation (`val_bpb`, lower is better).
   6. Fixed-prompt sample generations.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib
 import json
 import math
@@ -31,6 +32,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 RECORD_SEP = "\n<|endoftext|>\n"
+BENCHMARK = "hl-lm-v0.1"
+DEFAULT_MODEL = "hl_lm.model:HLLM"
+# Pin the two canonical UTF-8/LF files independently of the writable local manifest.
+CANONICAL_SPLITS = {
+    "train": (25_000, "7bc61aec2c77609cce89c5c50b246f433f0f98ac8457aa0e929b3d7f49c9c1b3"),
+    "val": (1_000, "d7998c8fdf77d5e9c56ccc1245bc11be2761db70ac3b5c80c546227340c8df0e"),
+}
 
 # Forbidden neural-network, deep-learning, pretrained-model, and LLM-API packages.
 FORBIDDEN_MODULES = frozenset(
@@ -104,9 +112,12 @@ def audit_source_tree(pkg_dir: Path) -> list[str]:
                 for alias in node.names:
                     if alias.name in FORBIDDEN_MODULES or _root_pkg(alias.name) in FORBIDDEN_MODULES:
                         violations.append(f"{py_file.relative_to(ROOT)}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module in FORBIDDEN_MODULES or _root_pkg(node.module) in FORBIDDEN_MODULES:
-                    violations.append(f"{py_file.relative_to(ROOT)}:{node.lineno}: from {node.module} import ...")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and (node.module in FORBIDDEN_MODULES or _root_pkg(node.module) in FORBIDDEN_MODULES)
+            ):
+                violations.append(f"{py_file.relative_to(ROOT)}:{node.lineno}: from {node.module} import ...")
     return violations
 
 
@@ -121,7 +132,7 @@ def audit_loaded_modules() -> list[str]:
 
 @contextmanager
 def block_network():
-    """Prevent any outbound/inbound network access during training and evaluation."""
+    """Catch accidental use of Python sockets. This is not a process sandbox."""
     orig_socket = socket.socket
     orig_create = socket.create_connection
 
@@ -137,9 +148,14 @@ def block_network():
         socket.create_connection = orig_create  # type: ignore[assignment]
 
 
+def _read_split(path: Path) -> tuple[list[bytes], str]:
+    raw = path.read_text(encoding="utf-8").encode("utf-8")
+    stories = [s for s in raw.split(RECORD_SEP.encode("utf-8")) if s]
+    return stories, hashlib.sha256(raw).hexdigest()
+
+
 def load_stories(path: Path) -> list[bytes]:
-    text = path.read_text(encoding="utf-8")
-    return [s.encode("utf-8") for s in text.split(RECORD_SEP) if s]
+    return _read_split(path)[0]
 
 
 def dir_or_file_size(path: Path) -> int:
@@ -203,18 +219,18 @@ def evaluate_stories(model, stories: list[bytes]) -> tuple[float, int]:
     return total_bits, total_bytes
 
 
-def verify_order_invariance(model, stories: list[bytes]) -> None:
-    """Confirm `reset()` prevents cross-story state leakage on validation stories."""
-    if len(stories) < 2:
-        return
-    a, b = stories[0], stories[1]
-    bits_ab, _ = evaluate_stories(model, [a, b])
-    bits_ba, _ = evaluate_stories(model, [b, a])
-    if abs(bits_ab - bits_ba) > 1e-6:
-        raise RuntimeError(
-            f"Order-invariance check failed: bits([A,B])={bits_ab:.6f} vs bits([B,A])={bits_ba:.6f}. "
-            "Ensure reset() fully clears per-story state and update() does not mutate trained weights."
-        )
+def verify_order_invariance(model, stories: list[bytes], *, reference_model=None) -> None:
+    """Compare individual losses across orders, optionally against the trained model."""
+    indices = random.Random(42).sample(range(len(stories)), min(8, len(stories)))
+    reference = model if reference_model is None else reference_model
+    expected = {i: evaluate_stories(reference, [stories[i]])[0] for i in indices}
+    for i in reversed(indices):
+        actual, _ = evaluate_stories(model, [stories[i]])
+        if abs(expected[i] - actual) > 1e-6:
+            raise RuntimeError(
+                f"Order-invariance check failed for story {i}: "
+                f"{expected[i]:.6f} vs {actual:.6f} bits. Check reset() and save/load."
+            )
 
 
 def generate_sample(model, prompt: str, max_bytes: int = 200, temperature: float = 0.8, seed: int = 42) -> str:
@@ -250,7 +266,7 @@ def generate_sample(model, prompt: str, max_bytes: int = 200, temperature: float
 
 def run_eval(
     data_dir: Path,
-    model_cls_path: str = "hl_lm.model:HLLM",
+    model_cls_path: str = DEFAULT_MODEL,
     max_train_stories: int | None = None,
     max_val_stories: int | None = None,
     save_record: Path | None = None,
@@ -268,15 +284,33 @@ def run_eval(
             f"Missing data files in {data_dir}. Run `python3 scripts/prepare_data.py` first."
         )
 
-    train_stories = load_stories(train_path)
-    val_stories = load_stories(val_path)
+    train_stories, train_hash = _read_split(train_path)
+    val_stories, val_hash = _read_split(val_path)
+    debug_reasons = []
+    if model_cls_path != DEFAULT_MODEL:
+        debug_reasons.append("custom model")
+    if max_train_stories is not None or max_val_stories is not None:
+        debug_reasons.append("story limits")
+    for name, stories, digest in (
+        ("train", train_stories, train_hash),
+        ("val", val_stories, val_hash),
+    ):
+        if (len(stories), digest) != CANONICAL_SPLITS[name]:
+            debug_reasons.append(f"noncanonical {name} split (story count or SHA-256)")
+    if save_record is not None and debug_reasons:
+        raise ValueError("Cannot save a leaderboard record: " + ", ".join(debug_reasons))
+    if any(n is not None and n < 1 for n in (max_train_stories, max_val_stories)):
+        raise ValueError("Story limits must be positive.")
     if max_train_stories is not None:
         train_stories = train_stories[:max_train_stories]
     if max_val_stories is not None:
         val_stories = val_stories[:max_val_stories]
+    if not train_stories or not val_stories:
+        raise ValueError("Training and validation splits must both contain stories.")
+    train_count, train_bytes = len(train_stories), sum(map(len, train_stories))
 
     mod_name, cls_name = model_cls_path.split(":")
-    with block_network():
+    with block_network(), tempfile.TemporaryDirectory(prefix="hl_lm_artifact_") as tmpdir:
         mod = importlib.import_module(mod_name)
         model_cls = getattr(mod, cls_name)
 
@@ -291,16 +325,17 @@ def run_eval(
         train_sec = time.perf_counter() - t0
 
         # 3. Save & reload roundtrip (also measures true serialized artifact size)
-        with tempfile.TemporaryDirectory(prefix="hl_lm_artifact_") as tmpdir:
-            artifact_path = Path(tmpdir) / "model.bin"
-            model.save(artifact_path)
-            artifact_bytes = dir_or_file_size(artifact_path)
-            reloaded = model_cls.load(artifact_path)
+        artifact_path = Path(tmpdir) / "model.bin"
+        model.save(artifact_path)
+        artifact_bytes = dir_or_file_size(artifact_path)
 
         # 4. Order-invariance anti-leakage check
-        verify_order_invariance(reloaded, val_stories[:2])
+        probe = model_cls.load(artifact_path)
+        verify_order_invariance(probe, val_stories, reference_model=model)
+        del model, probe
 
-        # 5. Official causal evaluation
+        # 5. Keep probe state and its warmed caches out of the timed evaluation.
+        reloaded = model_cls.load(artifact_path)
         t1 = time.perf_counter()
         total_bits, total_bytes = evaluate_stories(reloaded, val_stories)
         eval_sec = time.perf_counter() - t1
@@ -324,14 +359,16 @@ def run_eval(
 
     val_bpb = total_bits / total_bytes
     result = {
-        "benchmark": "hl-lm-v0.1",
+        "benchmark": f"{BENCHMARK}-debug" if debug_reasons else BENCHMARK,
+        "train_sha256": train_hash,
+        "val_sha256": val_hash,
         "model": model_cls_path,
         "val_bpb": round(val_bpb, 6),
         "val_total_bits": round(total_bits, 2),
         "val_stories": len(val_stories),
         "val_bytes": total_bytes,
-        "train_stories": len(train_stories),
-        "train_bytes": sum(len(s) for s in train_stories),
+        "train_stories": train_count,
+        "train_bytes": train_bytes,
         "train_seconds": round(train_sec, 3),
         "eval_seconds": round(eval_sec, 3),
         "eval_bytes_per_sec": round(total_bytes / max(eval_sec, 1e-9), 1),
@@ -341,6 +378,9 @@ def run_eval(
         "machine": f"{platform.system()} {platform.machine()}",
         "samples": samples,
     }
+
+    if debug_reasons:
+        result["debug_reasons"] = debug_reasons
 
     if save_record is not None:
         save_record.parent.mkdir(parents=True, exist_ok=True)
@@ -352,10 +392,10 @@ def run_eval(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate an HL-LM model on val_bpb.")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
-    parser.add_argument("--model", default="hl_lm.model:HLLM", help="module:Class path")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="module:Class path")
     parser.add_argument("--max-train-stories", type=int, default=None)
     parser.add_argument("--max-val-stories", type=int, default=None)
-    parser.add_argument("--save-record", type=Path, default=None)
+    parser.add_argument("--save-record", type=Path, help="Save a full canonical run with the default model")
     parser.add_argument("--skip-samples", action="store_true")
     args = parser.parse_args()
 
