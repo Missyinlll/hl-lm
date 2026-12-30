@@ -1,4 +1,4 @@
-"""Order-14 byte PPM + within-story adaptation + word 4-gram/skip/name/PMI log-linear mixer."""
+"""Order-14 packed byte PPM + within-story adaptation + word 5-gram/Bayes/PMI log-linear mixer."""
 import gc
 import math
 import pickle
@@ -7,8 +7,8 @@ from collections import Counter, defaultdict
 
 from .interface import BaseHLLM
 
-ARTIFACT_FORMAT = ("hl-lm-loglin-v2", 2)
-MIN_COUNTS = (0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4)
+ARTIFACT_FORMAT = ("hl-lm-loglin-v3", 3)
+MIN_COUNTS = (0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3)
 MASK = tuple((1 << (8 * k)) - 1 for k in range(len(MIN_COUNTS)))
 STORY_ORDER = 10
 
@@ -17,9 +17,14 @@ ALPHA_LIST = tuple(sorted(ALPHA))
 NON_ALPHA = tuple(b for b in range(256) if b not in ALPHA)
 UPPER = frozenset(range(65, 91))
 SENT_END = frozenset((ord("."), ord("!"), ord("?"), ord("\n")))
+QUOTE_B = ord("\"")
 WORD_START_BYTES = frozenset((32, 10, 34, 40))
+
 BOS = 0
 NAME_ID = 1
+EOS_ID = 2
+QUOTE_ID = 3
+VOCAB_START = 4
 
 STOPWORDS = frozenset((
     b"the", b"a", b"an", b"and", b"to", b"of", b"in", b"it", b"is", b"was",
@@ -32,8 +37,17 @@ STOPWORDS = frozenset((
 
 
 def discounts(table):
-    """Clamped Chen-Goodman discounts (D1, D2, D3+) for a count table."""
-    n = Counter(c for row in table.values() for c in row.values() if c <= 4)
+    """Clamped Chen-Goodman discounts (D1, D2, D3+) for packed-int or dict count tables."""
+    n = Counter()
+    for val in table.values():
+        if type(val) is int:
+            c = val >> 8
+            if c <= 4:
+                n[c] += 1
+        else:
+            for c in val.values():
+                if c <= 4:
+                    n[c] += 1
     if not n[1] or not n[2]:
         return 0.62, 0.78, 0.86
     y = n[1] / (n[1] + 2 * n[2])
@@ -60,64 +74,96 @@ class HLLM(BaseHLLM):
         self.base = [1.0 / 256.0] * 256
         self.tables = [{} for _ in MIN_COUNTS]
         self.discount = [(0.62, 0.78, 0.86) for _ in MIN_COUNTS]
-        self.id2w = [b"", b"<NAME>"]
+        self.id2w = [b"", b"<NAME>", b"<EOS>", b"<Q>"]
         self.w2id = {}
         self.name_ids = set()
+        self.cap_ids = set()
         self.content_ids = set()
+        self.w_uni = [0.0] * VOCAB_START
+        self.top_uni = []
         self.name_prior = []
         self.w2 = {}
         self.w3 = {}
         self.w4 = {}
+        self.w5 = {}
         self.sk1 = {}
         self.sk2 = {}
-        self.d_word = ((0.62, 0.78, 0.86),) * 3
+        self.sk13 = {}
+        self.d_word = ((0.62, 0.78, 0.86),) * 4
         self.pmi_triggers = {}
         self._static_cache = {}
         self.reset()
 
+    def _rebuild_runtime_index(self):
+        self.w2id = {w: idx for idx, w in enumerate(self.id2w) if idx >= VOCAB_START}
+        self.top_uni = sorted(
+            ((i, u) for i, u in enumerate(self.w_uni) if i >= VOCAB_START and u > 0.0),
+            key=lambda x: (-x[1], x[0]),
+        )[:120]
+
     def train(self, stories):
-        # Stage 1: Order-14 byte PPM with update exclusion; prune before word stage to bound peak RAM.
+        # Stage 1: Order-14 byte PPM with packed-int singletons ((count << 8) | byte) and update exclusion.
         counts = Counter()
         tables = [{} for _ in MIN_COUNTS]
         max_o = len(MIN_COUNTS) - 1
+        mask_max = MASK[-1]
+
         for story in stories:
             counts.update(story)
             ctx = order = 0
             for byte in story:
                 for k in range(order, 0, -1):
-                    row = tables[k].setdefault(ctx & MASK[k], {})
-                    row[byte] = row.get(byte, 0) + 1
-                    if row[byte] > 1:
-                        break
-                ctx = ((ctx << 8) | byte) & MASK[-1]
+                    tbl = tables[k]
+                    key = ctx & MASK[k]
+                    val = tbl.get(key)
+                    if val is None:
+                        tbl[key] = 256 | byte
+                    elif type(val) is int:
+                        b0 = val & 0xFF
+                        if b0 == byte:
+                            tbl[key] = val + 256
+                            break
+                        tbl[key] = {b0: val >> 8, byte: 1}
+                    else:
+                        c = val.get(byte, 0) + 1
+                        val[byte] = c
+                        if c > 1:
+                            break
+                ctx = ((ctx << 8) | byte) & mask_max
                 if order < max_o:
                     order += 1
 
         total = sum(counts.values()) + 256
         self.base = [(counts[b] + 1) / total for b in range(256)]
         self.discount = [discounts(t) for t in tables]
-        self.tables = [
-            {
-                x: dict(sorted(r.items()))
-                for x, r in sorted(tables[k].items())
-                if minimum <= 1 or sum(r.values()) >= minimum
-            }
-            for k, minimum in enumerate(MIN_COUNTS)
-        ]
+        pruned = []
+        for k, minimum in enumerate(MIN_COUNTS):
+            t_out = {}
+            for x in sorted(tables[k]):
+                val = tables[k][x]
+                if type(val) is int:
+                    if minimum <= 1 or (val >> 8) >= minimum:
+                        t_out[x] = val
+                elif minimum <= 1 or sum(val.values()) >= minimum:
+                    t_out[x] = dict(sorted(val.items()))
+            pruned.append(t_out)
+        self.tables = pruned
         del tables
         gc.collect()
 
-        # Stage 2: Pure-word 4-gram, skip-grams, automatic <NAME> discovery, and PMI topic triggers.
+        # Stage 2: Word 5-gram, skip-grams (sk1/sk2/sk13), <EOS>/<QUOTE> context, <NAME> class, and PMI.
         word_counts = Counter()
         mid_cap = Counter()
         mid_tot = Counter()
-        story_words = []
+        story_events = []
+
         for story in stories:
-            tokens = []
+            ev = []
             sent_start = True
             i, n = 0, len(story)
             while i < n:
-                if story[i] in ALPHA:
+                b = story[i]
+                if b in ALPHA:
                     j = i + 1
                     while j < n and story[j] in ALPHA:
                         j += 1
@@ -128,67 +174,93 @@ class HLLM(BaseHLLM):
                         mid_tot[lw] += 1
                         if raw[0] in UPPER:
                             mid_cap[lw] += 1
-                    tokens.append(lw)
+                    ev.append(lw)
                     sent_start = False
                     i = j
                 else:
-                    if story[i] in SENT_END:
+                    if b in SENT_END:
                         sent_start = True
+                        if not ev or ev[-1] != EOS_ID:
+                            ev.append(EOS_ID)
+                    elif b == QUOTE_B:
+                        ev.append(QUOTE_ID)
                     i += 1
-            story_words.append(tokens)
+            story_events.append(ev)
 
-        name_set = {
-            w for w, tot in mid_tot.items()
-            if tot >= 5 and w != b"i" and (mid_cap[w] / tot) >= 0.75
-        }
+        cap_set = {w for w, tot in mid_tot.items() if tot >= 5 and (mid_cap[w] / tot) >= 0.75}
+        cap_set.add(b"i")
+        name_set = {w for w in cap_set if w != b"i"}
+
         vocab = sorted(w for w, c in word_counts.items() if c >= 2)
-        self.id2w = [b"", b"<NAME>"] + vocab
-        self.w2id = {w: idx + 2 for idx, w in enumerate(vocab)}
-        self.name_ids = {self.w2id[w] for w in name_set if w in self.w2id}
+        self.id2w = [b"", b"<NAME>", b"<EOS>", b"<Q>"] + vocab
+        w2id = {w: idx + VOCAB_START for idx, w in enumerate(vocab)}
+        self.name_ids = {w2id[w] for w in name_set if w in w2id}
+        self.cap_ids = {w2id[w] for w in cap_set if w in w2id}
         self.content_ids = {
-            self.w2id[w]
+            w2id[w]
             for w in vocab
             if word_counts[w] >= 25 and w not in STOPWORDS and w not in name_set
         }
 
-        name_tot = sum(word_counts[w] for w in name_set if w in self.w2id) + len(self.name_ids)
+        tot_w_cnt = sum(word_counts[w] for w in vocab) + len(vocab)
+        self.w_uni = [0.0] * len(self.id2w)
+        if tot_w_cnt > 0:
+            for w in vocab:
+                self.w_uni[w2id[w]] = (word_counts[w] + 1.0) / tot_w_cnt
+
+        name_tot = sum(word_counts[w] for w in name_set if w in w2id) + len(self.name_ids)
         self.name_prior = (
             sorted(
-                ((self.w2id[w], (word_counts[w] + 1.0) / name_tot) for w in name_set if w in self.w2id),
+                ((w2id[w], (word_counts[w] + 1.0) / name_tot) for w in name_set if w in w2id),
                 key=lambda x: (-x[1], x[0]),
             )[:80]
             if name_tot > 0
             else []
         )
 
-        w2, w3, w4 = defaultdict(dict), defaultdict(dict), defaultdict(dict)
-        sk1, sk2 = defaultdict(dict), defaultdict(dict)
+        w2, w3, w4, w5 = defaultdict(dict), defaultdict(dict), defaultdict(dict), defaultdict(dict)
+        sk1, sk2, sk13 = defaultdict(dict), defaultdict(dict), defaultdict(dict)
         df = Counter()
         cooc = defaultdict(Counter)
 
-        for tokens in story_words:
-            ids = [self.w2id.get(w, -1) for w in tokens]
-            cids = [NAME_ID if x in self.name_ids else x for x in ids]
-            p1 = p2 = p3 = BOS
-            for idx_t, wid in enumerate(ids):
-                if wid >= 2:
+        for ev in story_events:
+            p1 = p2 = p3 = p4 = BOS
+            seen_content = set()
+            n_tok = 0
+            for item in ev:
+                if type(item) is int:
+                    p4, p3, p2, p1 = p3, p2, p1, item
+                    n_tok += 1
+                    continue
+                wid = w2id.get(item, -1)
+                if wid >= VOCAB_START:
                     tgt = NAME_ID if wid in self.name_ids else wid
                     row = w2[p1]
                     row[tgt] = row.get(tgt, 0) + 1
-                    if idx_t >= 1:
+                    if n_tok >= 1:
                         row = w3[(p2, p1)]
                         row[tgt] = row.get(tgt, 0) + 1
                         row = sk1[p2]
                         row[tgt] = row.get(tgt, 0) + 1
-                    if idx_t >= 2:
+                    if n_tok >= 2:
                         row = w4[(p3, p2, p1)]
                         row[tgt] = row.get(tgt, 0) + 1
                         row = sk2[p3]
                         row[tgt] = row.get(tgt, 0) + 1
-                c = cids[idx_t]
-                p3, p2, p1 = p2, p1, (c if c >= 0 else BOS)
+                        row = sk13[(p3, p1)]
+                        row[tgt] = row.get(tgt, 0) + 1
+                    if n_tok >= 3:
+                        row = w5[(p4, p3, p2, p1)]
+                        row[tgt] = row.get(tgt, 0) + 1
+                    if wid in self.content_ids:
+                        seen_content.add(wid)
+                    c = tgt
+                else:
+                    c = BOS
+                p4, p3, p2, p1 = p3, p2, p1, c
+                n_tok += 1
 
-            cset = sorted({x for x in ids if x in self.content_ids})
+            cset = sorted(seen_content)
             for a in cset:
                 df[a] += 1
             if len(cset) <= 80:
@@ -199,14 +271,21 @@ class HLLM(BaseHLLM):
                         ca[b] += 1
                         cooc[b][a] += 1
 
-        self.w2 = _prune_word_table(w2, 1, 96)
-        self.w3 = _prune_word_table(w3, 2, 48)
-        self.w4 = _prune_word_table(w4, 3, 24)
+        self.w2 = _prune_word_table(w2, 1, 128)
+        self.w3 = _prune_word_table(w3, 2, 64)
+        self.w4 = _prune_word_table(w4, 3, 32)
+        self.w5 = _prune_word_table(w5, 3, 16)
         self.sk1 = _prune_word_table(sk1, 3, 48)
         self.sk2 = _prune_word_table(sk2, 4, 32)
-        self.d_word = (discounts(self.w2), discounts(self.w3), discounts(self.w4))
+        self.sk13 = _prune_word_table(sk13, 3, 24)
+        self.d_word = (
+            discounts(self.w2),
+            discounts(self.w3),
+            discounts(self.w4),
+            discounts(self.w5),
+        )
 
-        n_docs = len(story_words)
+        n_docs = len(story_events)
         pmi = {}
         for a in sorted(cooc):
             dfa = df[a]
@@ -220,8 +299,9 @@ class HLLM(BaseHLLM):
                         scored.append((val, b))
             if scored:
                 scored.sort(key=lambda x: (-x[0], x[1]))
-                pmi[a] = [(b, round(v, 2)) for v, b in scored[:20]]
+                pmi[a] = [(b, round(v, 2)) for v, b in scored[:24]]
         self.pmi_triggers = pmi
+        self._rebuild_runtime_index()
         self._static_cache = {}
         self.reset()
 
@@ -231,7 +311,7 @@ class HLLM(BaseHLLM):
         self.sbuf = bytearray()
         self.stables = [{} for _ in range(STORY_ORDER + 1)]
         self.spos = {}
-        self.p1 = self.p2 = self.p3 = BOS
+        self.p1 = self.p2 = self.p3 = self.p4 = BOS
         self.cur_word = bytearray()
         self.sent_start = True
         self.in_word = False
@@ -244,10 +324,11 @@ class HLLM(BaseHLLM):
         self.active_cands = None
 
     def _compute_word_dist(self):
-        d_w2, d_w3, d_w4 = self.d_word
+        d_w2, d_w3, d_w4, d_w5 = self.d_word
         p = {}
         w_rem = 1.0
         for tbl, key, disc in (
+            (self.w5, (self.p4, self.p3, self.p2, self.p1), d_w5),
             (self.w4, (self.p3, self.p2, self.p1), d_w4),
             (self.w3, (self.p2, self.p1), d_w3),
             (self.w2, self.p1, d_w2),
@@ -263,18 +344,27 @@ class HLLM(BaseHLLM):
                 used += m
             w_rem *= max(1e-4, 1.0 - used)
 
+        if w_rem > 0.01 and self.top_uni:
+            for wid, u in self.top_uni:
+                p[wid] = p.get(wid, 0.0) + w_rem * u
+
         extras = []
         extra_w = 0.0
+        r13 = self.sk13.get((self.p3, self.p1))
+        if r13:
+            inv = 0.06 / sum(r13.values())
+            extras.append({wid: c * inv for wid, c in r13.items()})
+            extra_w += 0.06
         r1 = self.sk1.get(self.p2)
         if r1:
-            inv = 0.10 / sum(r1.values())
+            inv = 0.08 / sum(r1.values())
             extras.append({wid: c * inv for wid, c in r1.items()})
-            extra_w += 0.10
+            extra_w += 0.08
         r2 = self.sk2.get(self.p3)
         if r2:
-            inv = 0.05 / sum(r2.values())
+            inv = 0.04 / sum(r2.values())
             extras.append({wid: c * inv for wid, c in r2.items()})
-            extra_w += 0.05
+            extra_w += 0.04
 
         if self.story_w_total >= 4:
             bi = self.story_w_bi.get(self.p1)
@@ -282,11 +372,31 @@ class HLLM(BaseHLLM):
                 inv = 0.14 / sum(bi.values())
                 extras.append({wid: c * inv for wid, c in bi.items()})
                 extra_w += 0.14
-            uni_w = min(0.12, 0.008 * self.story_w_total)
+            uni_w = min(0.06, 0.004 * self.story_w_total)
             inv = uni_w / self.story_w_total
             extras.append({wid: c * inv for wid, c in self.story_w_uni.items()})
             extra_w += uni_w
 
+        base_scale = 1.0 - extra_w
+        merged = {wid: v * base_scale for wid, v in p.items()}
+        for src in extras:
+            for wid, v in src.items():
+                merged[wid] = merged.get(wid, 0.0) + v
+
+        # Multiplicative Bayes story unigram adaptation: P_ngram(w) * (P_story(w) / P_corpus(w))^0.35.
+        if self.story_w_total >= 4:
+            inv_st = 1.0 / self.story_w_total
+            w_uni = self.w_uni
+            for wid, c in self.story_w_uni.items():
+                if wid in merged and wid >= VOCAB_START:
+                    u = w_uni[wid]
+                    if u > 0.0:
+                        ratio = (c * inv_st) / u
+                        if ratio > 1.2:
+                            b = ratio ** 0.35
+                            merged[wid] *= 6.0 if b > 6.0 else b
+
+        # Multiplicative PMI topic boost.
         if self.story_content:
             scores = {}
             for a in self.story_content:
@@ -294,17 +404,10 @@ class HLLM(BaseHLLM):
                 if trig:
                     for b, sc in trig:
                         scores[b] = scores.get(b, 0.0) + sc
-            if scores:
-                pmi_w = min(0.08, 0.012 * len(self.story_content))
-                inv = pmi_w / sum(scores.values())
-                extras.append({b: sc * inv for b, sc in scores.items()})
-                extra_w += pmi_w
-
-        base_scale = 1.0 - extra_w
-        merged = {wid: v * base_scale for wid, v in p.items()}
-        for src in extras:
-            for wid, v in src.items():
-                merged[wid] = merged.get(wid, 0.0) + v
+            for b, sc in scores.items():
+                if b in merged:
+                    x = 0.18 * sc
+                    merged[b] *= math.exp(1.8 if x > 1.8 else x)
 
         name_mass = merged.pop(NAME_ID, 0.0)
         if name_mass > 1e-6:
@@ -321,16 +424,16 @@ class HLLM(BaseHLLM):
 
         if not merged:
             return None
-        top = sorted(merged.items(), key=lambda x: (-x[1], x[0]))[:200]
+        top = sorted(merged.items(), key=lambda x: (-x[1], x[0]))[:240]
         tot = sum(v for _, v in top)
         if tot <= 1e-9:
             return None
         inv = 1.0 / tot
         cap_all = self.sent_start
         return [
-            (self.id2w[wid], cap_all or (wid in self.name_ids), v * inv)
+            (self.id2w[wid], cap_all or (wid in self.cap_ids), v * inv)
             for wid, v in top
-            if wid >= 2
+            if wid >= VOCAB_START
         ]
 
     def update(self, byte):
@@ -372,7 +475,7 @@ class HLLM(BaseHLLM):
         else:
             if self.in_word:
                 wid = self.w2id.get(bytes(self.cur_word), -1)
-                if wid >= 2:
+                if wid >= VOCAB_START:
                     if wid in self.name_ids:
                         for nid in self.story_names:
                             self.story_names[nid] *= 0.92
@@ -386,15 +489,19 @@ class HLLM(BaseHLLM):
                     self.story_w_total += 1
                     bi = self.story_w_bi.setdefault(self.p1, {})
                     bi[tgt] = bi.get(tgt, 0) + 1
-                    cid = NAME_ID if wid in self.name_ids else wid
+                    cid = tgt
                 else:
                     cid = BOS
-                self.p3, self.p2, self.p1 = self.p2, self.p1, cid
+                self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, cid
                 self.cur_word.clear()
                 self.in_word = False
                 self.active_cands = None
             if byte in SENT_END:
                 self.sent_start = True
+                if self.p1 != EOS_ID:
+                    self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, EOS_ID
+            elif byte == QUOTE_B:
+                self.p4, self.p3, self.p2, self.p1 = self.p3, self.p2, self.p1, QUOTE_ID
             self.at_word_start = byte in WORD_START_BYTES
 
         self.ctx = ((self.ctx << 8) | byte) & MASK[-1]
@@ -410,17 +517,24 @@ class HLLM(BaseHLLM):
         weight = 1.0
         ctx = self.ctx
         for k in range(self.order, 0, -1):
-            row = self.tables[k].get(ctx & MASK[k])
-            if not row or weight < 1e-7:
+            val = self.tables[k].get(ctx & MASK[k])
+            if val is None or weight < 1e-7:
                 continue
-            scale = 1.0 / sum(row.values())
-            used = 0.0
             d = self.discount[k]
-            for byte, count in row.items():
-                mass = (count - d[2 if count >= 3 else count - 1]) * scale
+            if type(val) is int:
+                count = val >> 8
+                byte = val & 0xFF
+                mass = (count - d[2 if count >= 3 else count - 1]) / count
                 p[byte] += weight * mass
-                used += mass
-            weight *= max(1e-6, 1.0 - used)
+                weight *= max(1e-6, 1.0 - mass)
+            else:
+                scale = 1.0 / sum(val.values())
+                used = 0.0
+                for byte, count in val.items():
+                    mass = (count - d[2 if count >= 3 else count - 1]) * scale
+                    p[byte] += weight * mass
+                    used += mass
+                weight *= max(1e-6, 1.0 - used)
         res = [q + weight * u for q, u in zip(p, self.base)]
         if len(self._static_cache) < 250000:
             self._static_cache[key] = res
@@ -467,10 +581,10 @@ class HLLM(BaseHLLM):
             if positions:
                 buf = self.sbuf
                 n = len(buf)
-                for p_idx in reversed(positions[-12:]):
+                for p_idx in reversed(positions[-16:]):
                     l = 4
                     i, j = p_idx - 5, n - 5
-                    while i >= 0 and j >= 0 and buf[i] == buf[j] and l < 32:
+                    while i >= 0 and j >= 0 and buf[i] == buf[j] and l < 36:
                         l += 1
                         i -= 1
                         j -= 1
@@ -497,7 +611,7 @@ class HLLM(BaseHLLM):
                 p_byte = [rem * q for q in p_byte]
                 p_byte[match_b] += beta
 
-        # 2) Prefix-consistent word-to-byte projection + log-linear context mixing.
+        # 2) Prefix-consistent word-to-byte projection + log-linear Product-of-Experts fusion.
         wp = None
         w_weight = 0.0
         if self.at_word_start:
@@ -516,7 +630,7 @@ class HLLM(BaseHLLM):
                         inv = alpha_mass / tot
                         for b in wp:
                             wp[b] *= inv
-                        w_weight = 0.50
+                        w_weight = 0.58
         elif self.in_word and self.active_cands:
             pos_w = len(self.cur_word)
             wp_alpha = {}
@@ -540,27 +654,29 @@ class HLLM(BaseHLLM):
                     for b in NON_ALPHA:
                         if p_byte[b] > 1e-7:
                             wp[b] = p_byte[b] * es
-                w_weight = 0.40
+                w_weight = 0.46
 
         if wp is None or w_weight <= 0.0:
             return p_byte
 
-        eps = 0.04
+        eps = 0.055
         one_m_eps = 1.0 - eps
-        rem = 1.0 - w_weight
-        bm = eps ** w_weight
+        ps = 1.06
+        w_eff = w_weight * ps
+        r_eff = (1.0 - w_weight) * ps
+        bm = eps ** w_eff
         if self.at_word_start:
-            out = list(p_byte)
+            out = [q ** ps for q in p_byte]
             for b in ALPHA_LIST:
                 out[b] *= bm
             for b, v in wp.items():
                 pb = p_byte[b]
-                out[b] = (pb ** rem) * ((one_m_eps * v + eps * pb) ** w_weight)
+                out[b] = (pb ** r_eff) * ((one_m_eps * v + eps * pb) ** w_eff)
         else:
-            out = [q * bm for q in p_byte]
+            out = [(q ** ps) * bm for q in p_byte]
             for b, v in wp.items():
                 pb = p_byte[b]
-                out[b] = (pb ** rem) * ((one_m_eps * v + eps * pb) ** w_weight)
+                out[b] = (pb ** r_eff) * ((one_m_eps * v + eps * pb) ** w_eff)
         inv = 1.0 / sum(out)
         return [x * inv for x in out]
 
@@ -572,13 +688,17 @@ class HLLM(BaseHLLM):
             self.discount,
             self.id2w,
             sorted(self.name_ids),
+            sorted(self.cap_ids),
             sorted(self.content_ids),
+            self.w_uni,
             self.name_prior,
             self.w2,
             self.w3,
             self.w4,
+            self.w5,
             self.sk1,
             self.sk2,
+            self.sk13,
             self.d_word,
             self.pmi_triggers,
         )
@@ -601,19 +721,24 @@ class HLLM(BaseHLLM):
             model.discount,
             model.id2w,
             name_ids_list,
+            cap_ids_list,
             content_ids_list,
+            model.w_uni,
             model.name_prior,
             model.w2,
             model.w3,
             model.w4,
+            model.w5,
             model.sk1,
             model.sk2,
+            model.sk13,
             model.d_word,
             model.pmi_triggers,
         ) = state[1]
-        model.w2id = {w: idx for idx, w in enumerate(model.id2w) if idx >= 2}
         model.name_ids = set(name_ids_list)
+        model.cap_ids = set(cap_ids_list)
         model.content_ids = set(content_ids_list)
+        model._rebuild_runtime_index()
         model._static_cache = {}
         model.reset()
         return model
