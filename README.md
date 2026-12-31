@@ -24,6 +24,7 @@ Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`
 | **3** | **`0.889244`** | 49.05 MiB | 48.34 KiB | 6.7 KB/s | Byte PPM + IMKN word and class 5-grams with story openings, dialogue and class-based punctuation | `@muma378`, `@qianlihuang` | [`003`](records/003_story_context.json) |
 | **4** | **`0.872486`** | 14.15 MiB | 19.41 KiB | 3.2 KB/s | Word and separator runs with learned classes and adaptive byte backoff | `@qianlihuang` | [`004`](records/004_word_runs.json) |
 | **5** | **`0.862904`** | 15.38 MiB | 22.45 KiB | 3.2 KB/s | Longer word, class and byte contexts with lossless suffix and continuation coding | `@qianlihuang` | [`005`](records/005_kept_context.json) |
+| **6** | **`0.861295`** | 15.38 MiB | 25.80 KiB | 8.3 KB/s | Word-boundary spelling mix with [Cython run prediction](https://github.com/qianlihuang/hl-lm/pull/6#method) | `@qianlihuang` | [`006`](records/006_boundary_backoff.json) |
 
 *Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
 

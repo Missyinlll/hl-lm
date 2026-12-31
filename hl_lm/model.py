@@ -1,14 +1,14 @@
-"""A word and separator model with causal byte backoff. Python standard library only."""
+"""A word and separator model with causal byte backoff. Optional Cython acceleration."""
 import lzma
 import pickle
 import re
 from collections import Counter, defaultdict
-from math import exp, log, log1p, sqrt
+from math import exp, log, sqrt
 
+from ._runs import UNK, BOS, SPACE, columns, next_run
 from ._tables import pack, unpack
 from .interface import BaseHLLM
 
-UNK, BOS, SPACE = range(3)
 START = (BOS,) * 6
 FORMAT = b"HL-LM-runs-3\0"
 
@@ -232,6 +232,7 @@ class HLLM(BaseHLLM):
                 token = tokens[first + j]
                 pairs.append((token[0], self.groups[first + j]))
                 index[token[0]].append((token, j, self.groups[first + j]))
+            bases, pairs, uni = columns(bases, pairs, uni, first)
             self.models.append((first, lex, cls, uni, ratios, raw, bases, pairs, dict(index)))
         first, raw = models[0][0], models[0][5]
         self.skips = []
@@ -259,84 +260,7 @@ class HLLM(BaseHLLM):
         self.following = self.forecast = None
         self.escape = 0.2
 
-    @staticmethod
-    def _backoff(table, history):
-        """Interpolate discounted counts, leaving residual mass for the unigram prior."""
-        mass, extra = 1.0, {}
-        for start in range(len(history)):
-            row = table.get(history[start:])
-            if row:
-                scale = mass / sum(row.values())
-                used = 0.0
-                for w, count in row.items():
-                    gain = count - (0.78 if count == 1 else 1.15 if count == 2 else 1.4)
-                    extra[w] = extra.get(w, 0.0) + gain * scale
-                    used += gain
-                mass -= used * scale
-        extra.pop(UNK, None)
-        return extra, mass
-
-    def _adapt(self, weights, first, raw, h, register, factor):
-        # Recurrence is stronger evidence for a rare word than a common one.
-        length = 0.68 * log((self.position + 10) / 100)
-        for w, n in self.count.items():
-            boost = 1.5 * log1p(n) - 1.25 - 0.8 * log(100 * raw[w]) - length
-            boost += 0.5 * log1p(self.bigram[h[-1], w]) - 0.38 * register[w]
-            boost -= 0.7 * (self.position - self.seen[w] < 5)
-            weights[w - first] *= exp(boost)
-        for w, boost in self.topic.items():
-            weights[w - first] *= boost
-        for table, key in zip(self.skips, (h[-2], h[-3], (h[-3], h[-1]))):
-            for j, boost in table.get(key, ()):
-                weights[j] *= boost
-        # Most of the name probability goes to characters already in this story.
-        if self.names:
-            mass = weights[self.tag - first]
-            prior = mass
-            if self.mentions:
-                mass *= 3
-                prior = 0.05 * mass
-            for w, p in self.names.items():
-                weights[w - first] = prior * p
-            if self.mentions:
-                recent = (mass - prior) * factor[self.groups[self.tag]] / sum(self.mentions.values())
-                return [(name, recent * c) for name, c in self.mentions.items()]
-        return []
-
-    def _next_run(self):
-        # Consider the boundary hypothesis without committing to it.
-        if self.following is not None:
-            return self.following
-        gap = self.prefix.isalpha()
-        prev = self.ids.get(self.prefix, UNK if gap else SPACE)
-        if prev == UNK and self.prefix.istitle():
-            prev = self.tag
-        h = self.history if prev == SPACE else self.history[1:] + (prev,)
-        q = self.quoted ^ bool(self.prefix.count(b'"') % 2)
-        first, lex, cls, uni, ratios, raw, bases, pairs, index = self.models[gap]
-        # Combine lexical evidence with the relative lift of its learned class.
-        word, tail = self._backoff(lex, tuple(self.alias[w] for w in h))
-        group, rem = self._backoff(cls, tuple(self.groups[w] for w in h))
-        lift = [0.0] * self.class_count
-        factor = [1.0] * self.class_count
-        for i, p, v in ratios:
-            lift[i] = log((group.get(i, 0) + rem * p) / v)
-            factor[i] = exp((0.36 if gap else 0.40) * lift[i])
-        weights = bases[q].copy()
-        power = 0.56 if gap else 0.62 if self.position >= 8 else 0.69
-        reg = self.register[q]
-        for w, v in word.items():
-            r = v / (tail * uni[w])
-            adj = 0.45 - 0.4 * reg[w] if gap else 1.15 - 0.65 * reg[w] - 0.15 * lift[self.groups[w]]
-            weights[w - first] *= (1 + r)**power * exp(adj * r / (1 + r))
-        recent = [] if gap else self._adapt(weights, first, raw, h, reg, factor)
-        starts = [0.0] * 256
-        for (b, c), v in zip(pairs, weights):
-            starts[b] += v * factor[c]
-        for token, v in recent:
-            starts[token[0]] += v
-        self.following = starts, weights, index, factor, recent, prev, h, q
-        return self.following
+    _next_run = next_run
 
     def predict(self):
         """Share next-byte mass between longer tokens and possible run endings."""
@@ -357,15 +281,18 @@ class HLLM(BaseHLLM):
                 if v:
                     run[b] += scale * v
 
-        # A spelling model gives unseen words a path through the prefix tree.
+        # After a letter, leave more mass for short spelling contexts. A rare
+        # suffix can otherwise dominate the next byte in an unfamiliar word.
+        in_word = self.prefix.isalpha()
+        discount = 1.8 if in_word else 0.6
         base, mass = [1e-11] * 256, 1.0
         for j in range(min(len(self.suffix), 8), -1, -1):
             row = self.chars.get(self.suffix[-j:] if j else b'')
             if row:
-                scale = mass / (sum(row.values()) + 0.6 * len(row))
+                scale = mass / (sum(row.values()) + discount * len(row))
                 for b, v in row.items():
                     base[b] += scale * v
-                mass = scale * 0.6 * len(row)
+                mass = scale * discount * len(row)
         char = base.copy()
         match = None
         for j in range(len(self.suffix), 1, -1):
@@ -386,7 +313,10 @@ class HLLM(BaseHLLM):
             scale = 8 * sum(p) / sum(match.values())
             for b, v in match.items():
                 p[b] *= (1 + v * scale / p[b])**0.075
-        a, b = (1 - self.escape) / sum(p), self.escape / sum(char)
+        # At a possible word onset the run model has a fresh lexical prior.
+        # Discount spelling here, then update its posterior using this same mix.
+        escape = 0.8 * self.escape if end and not in_word else self.escape
+        a, b = (1 - escape) / sum(p), escape / sum(char)
         probs = [a * x + b * y for x, y in zip(p, char)]
         self.forecast = probs[:], char, b
         return probs
