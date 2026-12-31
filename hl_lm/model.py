@@ -5,11 +5,12 @@ import re
 from collections import Counter, defaultdict
 from math import exp, log, log1p, sqrt
 
+from ._tables import pack, unpack
 from .interface import BaseHLLM
 
 UNK, BOS, SPACE = range(3)
 START = (BOS,) * 6
-FORMAT = b"HL-LM-runs-2\0"
+FORMAT = b"HL-LM-runs-3\0"
 
 
 def _classes(sequences, first, size):
@@ -197,7 +198,10 @@ class HLLM(BaseHLLM):
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(FORMAT + lzma.compress(pickle.dumps(self.state, protocol=5), preset=6))
+        *meta, models, chars = self.state
+        packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
+        payload = pickle.dumps((*meta, packed, pack(chars)), protocol=5)
+        path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
     @classmethod
     def load(cls, path):
@@ -206,7 +210,9 @@ class HLLM(BaseHLLM):
         if not raw.startswith(FORMAT):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        model._install(pickle.loads(lzma.decompress(raw[len(FORMAT):])))
+        *meta, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
+        models = [(first, unpack(lex), unpack(cls), *rest) for first, lex, cls, *rest in packed]
+        model._install((*meta, models, unpack(chars, bytes)))
         return model
 
     def _install(self, state):
