@@ -10,7 +10,10 @@ from ._tables import pack, unpack
 from .interface import BaseHLLM
 
 START = (BOS,) * 6
-FORMAT = b"HL-LM-runs-3\0"
+# Minimum count, log-lift weight and prior for the two distances, word pair
+# and its class fallback. Both pair rows use the same smoothing.
+SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
+FORMAT = b"HL-LM-runs-4\0"
 
 
 def _classes(sequences, first, size):
@@ -109,6 +112,19 @@ def _topics(seqs, first):
     return out
 
 
+def _recurrence(counts, documents, n_stories, first, size):
+    """Smoothed excess repeats per story containing a word, relative to its rate."""
+    burst = [0.0] * size
+    for w in range(first, size):
+        docs = documents[w]
+        if not docs:  # Names share a single history and recurrence prior.
+            continue
+        rate = counts[w] / n_stories
+        repeats = (counts[w] - docs + 2 + 4 * rate) / (docs + 10)
+        burst[w] = log(repeats / (rate + 0.1))
+    return burst
+
+
 def _fit(stories):
     runs = [re.findall(rb'[A-Za-z]+|[^A-Za-z]+', story) for story in stories]
     freq = Counter(w for s in runs for w in s)
@@ -133,12 +149,13 @@ def _fit(stories):
 
     # Cue words predict which other words are likely in this document.
     topics = _topics(seqs, first)
-    counts, speech = Counter(), Counter()
+    counts, speech, documents = Counter(), Counter(), Counter()
     quotes = {i for i, w in enumerate(tokens) if w and w.count(b'"') % 2}
-    skips = [defaultdict(Counter) for _ in range(3)]
+    skips = [defaultdict(Counter) for _ in SKIP_PARAMS]
     for seq in seqs:
         h, quoted = START, False
         counts.update(seq)
+        documents.update({alias[w] for w in seq if w >= first})
         for w in seq:
             if quoted:
                 speech[w] += 1
@@ -147,16 +164,18 @@ def _fit(stories):
                 skips[0][h[-2]][w] += 1
                 skips[1][h[-3]][w] += 1
                 skips[2][h[-3], h[-1]][w] += 1
+                skips[3][groups[h[-3]], groups[h[-1]]][w] += 1
             if w != SPACE:
                 h = h[1:] + (w,)
     for i, table in enumerate(skips):
-        floor = (4, 4, 3)[i]
+        floor = SKIP_PARAMS[i][0]
         skips[i] = {h: {w: n for w, n in sorted(r.items()) if n >= floor}
                     for h, r in sorted(table.items()) if max(r.values()) >= floor}
     share = sum(speech.values()) / max(sum(counts.values()), 1)
     if names:
         counts[tag] = sum(names.values())
         speech[tag] = sum(speech[i] for i in names)
+    burst = _recurrence(counts, documents, len(seqs), first, len(tokens))
     q = min(0.999, max(0.001, share))
     register = [[log(((speech[w] if inside else counts[w] - speech[w]) + 5 * p) / ((counts[w] + 5) * p))
                  for w in range(len(tokens))] for inside, p in enumerate((1 - q, q))]
@@ -170,8 +189,13 @@ def _fit(stories):
         ratios = [(c, prior[c], p) for c, p in marg.items() if p]
         norm = sum(counts[w] for w in active) or 1
         raw = {w: counts[w] / norm for w in active}
-        bases = [[uni[w] * (raw[w] / uni[w])**(0.0 if gap else 0.10) * exp(reg[w]) if w in uni else 0.0
-                  for w in active] for reg in register]
+        # A fresh word gets a flatter prior. Repetitions are handled by the story cache.
+        power, style = (0.83, 0.92) if gap else (0.73, 0.34)
+        bases = [[uni.get(w, 0.0)**power * exp(style * reg[w]) for w in active]
+                 for reg in register]
+        if gap:
+            # Dialogue depends less on class context and more on marginal counts.
+            bases[1] = [v * raw[w]**0.10 for w, v in zip(active, bases[1])]
         models.append((active.start, lex, cls, uni, ratios, raw, bases))
 
     # Repeated suffixes stop updating shorter contexts once their extension is known.
@@ -187,7 +211,7 @@ def _fit(stories):
             h = (h + bytes([b]))[-8:]
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
                   if len(h) <= 5 or sum(row.values()) > 1}
-    return tokens, groups, alias, names, topics, skips, register, models, byte_table
+    return tokens, groups, alias, names, topics, skips, register, burst, models, byte_table
 
 
 class HLLM(BaseHLLM):
@@ -218,7 +242,7 @@ class HLLM(BaseHLLM):
     def _install(self, state):
         self.state = state
         (tokens, self.groups, self.alias, names, self.topics, skips,
-         self.register, models, self.chars) = state
+         self.register, self.burst, models, self.chars) = state
         self.ids = {w: i for i, w in enumerate(tokens)}
         total = sum(names.values())
         self.class_count = max(self.groups) + 1
@@ -232,15 +256,17 @@ class HLLM(BaseHLLM):
                 token = tokens[first + j]
                 pairs.append((token[0], self.groups[first + j]))
                 index[token[0]].append((token, j, self.groups[first + j]))
-            bases, pairs, uni = columns(bases, pairs, uni, first)
-            self.models.append((first, lex, cls, uni, ratios, raw, bases, pairs, dict(index)))
+            bases, pairs, uni = columns(bases, pairs, uni, first, self.burst)
+            self.models.append((first, lex, cls, uni, ratios, bases, pairs, dict(index)))
         first, raw = models[0][0], models[0][5]
+        self.log_freq = [0.0] * first + [log(100 * raw[w]) for w in range(first, len(tokens))]
         self.skips = []
-        for table, power, prior in zip(skips, (0.15, 0.17, 0.075), (100, 100, 8)):
+        for table, (_, power, prior) in zip(skips, SKIP_PARAMS):
             factors = {}
             for h, row in table.items():
                 scale = sum(row.values()) + prior
-                factors[h] = [(w - first, (1 + n / (scale * raw[w]))**power) for w, n in row.items()]
+                factors[h] = [(w, power * log(1 + n / (scale * raw[w])))
+                              for w, n in row.items()]
             self.skips.append(factors)
         self.reset()
 
@@ -248,9 +274,9 @@ class HLLM(BaseHLLM):
         """Every story starts with an empty cache and the same prior over channels."""
         self.history = START
         self.quoted = False
-        self.count = Counter()
-        self.bigram = Counter()
-        self.seen = {}
+        self.count = {}
+        self.bigram = defaultdict(dict)
+        self.seen = [None] * len(self.groups)
         self.mentions = {}
         self.topic = {}
         self.position = 0
@@ -336,17 +362,19 @@ class HLLM(BaseHLLM):
         if not self.prefix or self.prefix.isalpha() != piece.isalpha():
             _, weights, index, factor, recent, w, h, q = self._next_run()
             if self.prefix.isalpha():
-                if w and w not in self.seen:
+                if w and self.seen[w] is None:
                     for t, v in self.topics.get(w, {}).items():
-                        lift = self.topic.get(t, 1.0) * exp(0.18 * v)
-                        self.topic[t] = min(exp(1.08), max(exp(-1.08), lift))
+                        # Keep signed log evidence so a repeated word can discount it.
+                        lift = self.topic.get(t, 0.0) + 0.18 * v
+                        self.topic[t] = min(1.08, max(-1.08, lift))
                 if w in self.names:
                     for t in self.mentions:
                         self.mentions[t] *= 0.9
                     self.mentions[self.prefix] = self.mentions.get(self.prefix, 0.0) + 1
                 elif w:
-                    self.count[w] += 1
-                    self.bigram[self.history[-1], w] += 1
+                    self.count[w] = self.count.get(w, 0) + 1
+                    row = self.bigram[self.history[-1]]
+                    row[w] = row.get(w, 0) + 1
                 self.seen[w] = self.position
                 self.position += 1
             self.history, self.quoted = h, q
