@@ -5,11 +5,12 @@ import re
 from collections import Counter, defaultdict
 from math import exp, log, log1p, sqrt
 
+from ._tables import pack, unpack
 from .interface import BaseHLLM
 
 UNK, BOS, SPACE = range(3)
-START = (BOS,) * 5
-FORMAT = b"HL-LM-runs-1\0"
+START = (BOS,) * 6
+FORMAT = b"HL-LM-runs-3\0"
 
 
 def _classes(sequences, first, size):
@@ -71,9 +72,9 @@ def _grams(seqs, first, code, gap):
         rows = defaultdict(dict)
         for key, c in counts.items():
             back[key[1:]] += 1
-            if c > 1 or n < 4:
+            if c > 1 or n < 5:
                 rows[key[:-1]][key[-1]] = c
-        cutoff = 6 if gap and n >= 2 else 1 + (n >= 3)
+        cutoff = 4 if gap and n >= 2 else 1 + (n >= 4)
         for h in sorted(rows):
             if sum(rows[h].values()) >= cutoff:
                 tables[h] = dict(sorted(rows[h].items()))
@@ -183,9 +184,9 @@ def _fit(stories):
                 row[b] = row.get(b, 0) + 1
                 if row[b] > 1:
                     break
-            h = (h + bytes([b]))[-6:]
+            h = (h + bytes([b]))[-8:]
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
-                  if len(h) <= 4 or sum(row.values()) > 1}
+                  if len(h) <= 5 or sum(row.values()) > 1}
     return tokens, groups, alias, names, topics, skips, register, models, byte_table
 
 
@@ -197,7 +198,10 @@ class HLLM(BaseHLLM):
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(FORMAT + lzma.compress(pickle.dumps(self.state, protocol=5), preset=6))
+        *meta, models, chars = self.state
+        packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
+        payload = pickle.dumps((*meta, packed, pack(chars)), protocol=5)
+        path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
     @classmethod
     def load(cls, path):
@@ -206,7 +210,9 @@ class HLLM(BaseHLLM):
         if not raw.startswith(FORMAT):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        model._install(pickle.loads(lzma.decompress(raw[len(FORMAT):])))
+        *meta, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
+        models = [(first, unpack(lex), unpack(cls), *rest) for first, lex, cls, *rest in packed]
+        model._install((*meta, models, unpack(chars, bytes)))
         return model
 
     def _install(self, state):
@@ -353,7 +359,7 @@ class HLLM(BaseHLLM):
 
         # A spelling model gives unseen words a path through the prefix tree.
         base, mass = [1e-11] * 256, 1.0
-        for j in range(min(len(self.suffix), 6), -1, -1):
+        for j in range(min(len(self.suffix), 8), -1, -1):
             row = self.chars.get(self.suffix[-j:] if j else b'')
             if row:
                 scale = mass / (sum(row.values()) + 0.6 * len(row))
